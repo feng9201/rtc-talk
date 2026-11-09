@@ -146,9 +146,11 @@ class WebRtcMedia : public Audio {
   WebRtcMedia(const AudioOptions& options,const Json& ice,std::shared_ptr<MicrophoneGate> gate,Event event)
       : config_({{"audio_backend",options.backend},{"recording_device",options.recording_device},
                  {"playout_device",options.playout_device}}),
-        gate_(std::move(gate)),event_(std::move(event)),send_("send",event_),recv_("recv",event_) {
+        gate_(std::move(gate)),event_(std::move(event)),send_("send",event_),recv_("recv",event_),gain_(options.playout_gain) {
     const auto& config=config_;
     gate_->close();
+    if(!valid_playout_gain(gain_))throw Error(400);
+    recv_.gain=gain_;
     // 默认不输出 WebRTC 的 SDP/候选日志，避免凭证进入诊断输出。
     webrtc::LogMessage::LogToDebug(webrtc::LS_NONE);
     try {
@@ -177,6 +179,8 @@ class WebRtcMedia : public Audio {
     apm.echo_canceller.enabled=backend!="fake";
     apm.noise_suppression.enabled=backend!="fake";
     apm.gain_controller2.enabled=backend!="fake";
+    apm.gain_controller1.enabled=false;
+    apm.gain_controller2.input_volume_controller.enabled=false;
     apm.high_pass_filter.enabled=true;
     // 合成内容检测不经过 APM，避免默认音频选项重新启用 AEC 而抵消测试正弦。
     if(backend!="fake")deps.audio_processing_builder=std::make_unique<webrtc::BuiltinAudioProcessingBuilder>(apm);
@@ -200,18 +204,30 @@ class WebRtcMedia : public Audio {
   ~WebRtcMedia() override { cleanup(); }
   void cleanup() noexcept {
     gate_->close();
+    logging::emit(logging::Level::info,"media.cleanup_started");
     if(send_.pc)send_.pc->Close();
+    logging::emit(logging::Level::info,"media.send_closed");
     if(recv_.pc)recv_.pc->Close();
+    logging::emit(logging::Level::info,"media.peers_closed");
     send_.pc=nullptr;recv_.pc=nullptr;sender_=nullptr;track_=nullptr;factory_=nullptr;
-    if(adm_)worker_->BlockingCall([&]{adm_->StopRecording();adm_->StopPlayout();adm_->Terminate();});
+    logging::emit(logging::Level::info,"media.factory_released");
+    if(adm_)worker_->BlockingCall([&]{
+      adm_->StopRecording();logging::emit(logging::Level::info,"media.capture_stopped");
+      adm_->StopPlayout();logging::emit(logging::Level::info,"media.playout_stopped");
+      adm_->Terminate();
+    });
+    logging::emit(logging::Level::info,"media.adm_stopped");
     adm_=nullptr;sine_=nullptr;
     if(signaling_)signaling_->Stop();
     if(worker_)worker_->Stop();
     if(network_)network_->Stop();
+    logging::emit(logging::Level::info,"media.threads_stopped");
   }
   Json offer() override {
     logging::emit(logging::Level::debug,"media.publish_offer");
-    select_devices();ensure_track();create(send_);
+    // M146 lazily initializes the voice engine on the FIRST PC and selects
+    // default ADM devices there. Apply explicit selection AFTER that reset.
+    create(send_);select_devices();ensure_track();
     if(!sender_){
       webrtc::RtpTransceiverInit init;init.direction=webrtc::RtpTransceiverDirection::kSendOnly;init.stream_ids={"talk"};
       auto r=send_.pc->AddTransceiver(track_,init);if(!r.ok())throw std::runtime_error("添加音轨失败");sender_=r.value()->sender();
@@ -229,7 +245,7 @@ class WebRtcMedia : public Audio {
     // Never strip m-lines or claim successful video subscription.
     if(sdp.size()>128*1024||sdp.find('\0')!=std::string::npos)throw Error(400);
     if(sdp.rfind("m=video ",0)==0||sdp.find("\nm=video ")!=std::string::npos)throw Error(488);
-    select_devices();create(recv_);set_remote(recv_,webrtc::SdpType::kOffer,sdp);
+    create(recv_);select_devices();set_remote(recv_,webrtc::SdpType::kOffer,sdp);
     set_local(recv_,false);apply_gain(recv_);return {{"sdp",local(recv_)}};
   }
   void mute(bool muted) override {
@@ -237,6 +253,10 @@ class WebRtcMedia : public Audio {
     muted_=muted;
     if(track_)track_->set_enabled(!muted);
     apply_sender(sender_,!muted);
+  }
+  void set_gain(double gain) override {
+    if(!valid_playout_gain(gain))throw Error(400);
+    gain_=gain;apply_gain(recv_);
   }
   Json devices() override {
     return worker_->BlockingCall([&]{
@@ -267,12 +287,27 @@ class WebRtcMedia : public Audio {
 
     }
     if(sine_)out["fake_playout"]=sine_->stats();
+    int receiving_tracks=0;
+    if(recv_.pc)for(const auto& t:recv_.pc->GetTransceivers()) {
+      const auto direction=t->current_direction();
+      auto track=t->receiver()->track();
+      if(track && track->kind()=="audio" &&
+          (direction==webrtc::RtpTransceiverDirection::kRecvOnly ||
+           direction==webrtc::RtpTransceiverDirection::kSendRecv))++receiving_tracks;
+    }
+    out["audio_device"]=worker_->BlockingCall([&]{return Json{
+      {"recording",adm_->Recording()},{"playing",adm_->Playing()},
+      {"playout_gain",gain_},{"synthetic",bool(sine_)},{"receiving_tracks",receiving_tracks}};});
     return out;
   }
  private:
   void ensure_track(){
     if(track_)return;
-    auto source=factory_->CreateAudioSource(webrtc::AudioOptions());track_=factory_->CreateAudioTrack("mic",source.get());track_->set_enabled(false);
+    webrtc::AudioOptions options;
+    // Linux's default AGC1 mode is adaptive ANALOG. Keep hardware gain untouched;
+    // AGC2 remains digital, with its input-volume controller explicitly disabled.
+    options.auto_gain_control=false;
+    auto source=factory_->CreateAudioSource(options);track_=factory_->CreateAudioTrack("mic",source.get());track_->set_enabled(false);
   }
   void apply_sender(const webrtc::scoped_refptr<webrtc::RtpSenderInterface>& sender,bool enabled){
     if(!sender)return;
@@ -280,7 +315,7 @@ class WebRtcMedia : public Audio {
     if(!sender->SetParameters(p).ok()){if(track_)track_->set_enabled(false);throw std::runtime_error("设置发送状态失败");}
   }
   void apply_gain(Peer& peer){
-    peer.gain=0.5;
+    peer.gain=gain_;
     if(!peer.pc)return;
     for(auto& receiver:peer.pc->GetReceivers()){
       auto track=receiver->track();if(track&&track->kind()=="audio")static_cast<webrtc::AudioTrackInterface*>(track.get())->GetSource()->SetVolume(peer.gain.load());
@@ -335,6 +370,7 @@ class WebRtcMedia : public Audio {
   webrtc::scoped_refptr<webrtc::AudioTrackInterface> track_;
   webrtc::scoped_refptr<webrtc::RtpSenderInterface> sender_;
   bool selected_=false,muted_=true;
+  double gain_;
 };
 }
 std::unique_ptr<Audio> make_webrtc_audio(const AudioOptions& options,const Json& ice,

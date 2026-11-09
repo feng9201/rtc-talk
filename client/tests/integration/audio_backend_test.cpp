@@ -1,5 +1,6 @@
 #include "rtc_client/media/audio.h"
 #include "test.h"
+#include <limits>
 #ifdef RTC_TEST_WITH_TLS
 #include <asio/ssl.hpp>
 #endif
@@ -29,5 +30,16 @@ int main() { return test_main([] {
   catch(const Error& e){rejected=e.code==488;}
   CHECK(rejected);CHECK(!gate->is_open());
   CHECK(audio->stats().contains("send"));
+  audio->set_gain(0.0);
+  CHECK(audio->stats().at("audio_device").at("playout_gain")==0.0);
+  audio->set_gain(0.03);
+  CHECK(audio->stats().at("audio_device").at("playout_gain")==0.03);
+  for(const double value:{-0.1,1.1,std::numeric_limits<double>::infinity(),
+                          std::numeric_limits<double>::quiet_NaN()}) {
+    bool invalid=false;
+    try{audio->set_gain(value);}catch(const Error& e){invalid=e.code==400;}
+    CHECK(invalid);
+    CHECK(audio->stats().at("audio_device").at("playout_gain")==0.03);
+  }
   audio.reset();CHECK(!gate->is_open());
 }); }

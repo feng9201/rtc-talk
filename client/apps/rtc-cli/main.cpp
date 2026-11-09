@@ -23,6 +23,7 @@ struct Options {
   unsigned duration{3};
   bool signaling_only{false}, token_stdin{false};
   bool audio{false}, unmute{false};
+  bool list_audio_devices{false};
   media::AudioOptions audio_options;
 };
 bool room_id(const std::string& room) {
@@ -39,6 +40,9 @@ void usage() {
                "Or use --audio instead of --signaling-only in a WebRTC build:\n"
                "        --audio-backend alsa|pulse --recording-device ID --playout-device ID\n"
                "        [--unmute] (default: muted; explicit server authorization required)\n"
+               "        [--playout-gain 0..1] (digital amplitude, default 0.1; no mixer writes)\n"
+               "Or list devices without authentication or opening audio streams:\n"
+               "        --list-audio-devices [--audio-backend alsa|pulse] [--log-file FILE]\n"
 #ifdef RTC_ENABLE_TEST_AUDIO
                "        [--development-fake-audio] (synthetic 440Hz; no real devices)\n"
 #endif
@@ -52,6 +56,7 @@ Options parse(int argc, char** argv) {
     if (arg == "--signaling-only") { out.signaling_only = true; continue; }
     if (arg == "--audio") { out.audio = true; continue; }
     if (arg == "--unmute") { out.unmute = true; continue; }
+    if (arg == "--list-audio-devices") { out.list_audio_devices = true; continue; }
 #ifdef RTC_ENABLE_TEST_AUDIO
     if (arg == "--development-fake-audio") { out.audio_options.backend = "fake"; continue; }
 #endif
@@ -70,12 +75,26 @@ Options parse(int argc, char** argv) {
     }
     else if (arg == "--recording-device") out.audio_options.recording_device = value;
     else if (arg == "--playout-device") out.audio_options.playout_device = value;
+    else if (arg == "--playout-gain") {
+      std::size_t consumed{};
+      const auto gain=std::stod(value,&consumed);
+      if(consumed!=value.size() || !media::valid_playout_gain(gain))throw std::runtime_error("invalid gain");
+      out.audio_options.playout_gain=gain;
+    }
     else if (arg == "--duration") {
       std::size_t consumed{};
       const auto seconds = std::stoul(value,&consumed);
       if (consumed != value.size() || seconds < 1 || seconds > 60) throw std::runtime_error("invalid duration");
       out.duration = static_cast<unsigned>(seconds);
     } else throw std::runtime_error("unknown option");
+  }
+  if(out.list_audio_devices) {
+#ifndef RTC_WITH_WEBRTC
+    throw std::runtime_error("WebRTC backend not built");
+#endif
+    if(out.audio || out.signaling_only || out.unmute || out.token_stdin || !out.room.empty() ||
+        !out.transport.url.empty())throw std::runtime_error("device listing is offline only");
+    return out;
   }
   if (out.signaling_only == out.audio || !out.token_stdin || !WsTransport::valid_options(out.transport) ||
       (!out.room.empty() && !room_id(out.room)) || out.display.size() > 64)
@@ -226,7 +245,8 @@ class Probe final {
           [this](media::Result result) {
             if(ending_)return;
             if(!result.ok()){fail(result.code);return;}
-            event("audio.ready",{{"backend",options_.audio_options.backend},{"muted",true}});
+            event("audio.ready",{{"backend",options_.audio_options.backend},{"muted",true},
+              {"playout_gain",options_.audio_options.playout_gain}});
             join();
           }))fail(429);
     } else join();
@@ -282,6 +302,16 @@ class Probe final {
       if(!audio_->submit([](media::Audio& m){return m.stats();},[this](media::Result result) {
         if(ending_ || lifecycle_.state()!=SessionState::joined)return;
         if(!result.ok()){fail(result.code);return;}
+        const auto& device=result.data.at("audio_device");
+        const bool recording=device.at("recording").get<bool>();
+        const bool playing=device.at("playing").get<bool>();
+        if(!media::device_running(gate_->is_open(),device.at("receiving_tracks").get<int>()>0,
+                                  recording,playing)) {
+          const bool capture_failed=gate_->is_open() && !recording;
+          gate_->close();
+          event("audio.device.failed",{{"code",503},{"reason",capture_failed?"capture_unavailable":"playout_unavailable"}});
+          fail(503);return;
+        }
         event("audio.stats",std::move(result.data));collect_stats();
       }))fail(429);
     });
@@ -348,6 +378,16 @@ int main(int argc,char** argv) {
   if (argc == 2 && std::string(argv[1]) == "--help") { usage(); return 0; }
   try {
     auto options = parse(argc,argv);
+#ifdef RTC_WITH_WEBRTC
+    if(options.list_audio_devices) {
+      logging::Runtime logger(options.log_file);
+      auto gate=std::make_shared<MicrophoneGate>();
+      auto audio=media::make_webrtc_audio(options.audio_options,Json::array(),gate,[](std::string,Json){});
+      std::cout<<Json({{"schema",1},{"backend",options.audio_options.backend},
+        {"devices",audio->devices()}}).dump()<<std::endl;
+      return 0;
+    }
+#endif
     auto token = read_token();
     Probe probe(std::move(options));
     return probe.run(std::move(token));

@@ -16,6 +16,7 @@ import sys
 import urllib.parse
 import urllib.request
 import uuid
+import hashlib
 
 
 class SmokeFailure(RuntimeError):
@@ -33,11 +34,15 @@ def main():
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--dev-token", action="store_true", required=True)
     parser.add_argument("--existing-deployment", help="Reuse this script's isolated /tmp deployment for diagnosis")
-    parser.add_argument("--scenario", choices=("all", "duplex", "default-muted"), default="all")
-    parser.add_argument("--capture-core", action="store_true", help="Single-instance diagnosis only; core stays in isolated /tmp")
+    parser.add_argument("--scenario", choices=("all", "duplex", "default-muted", "devices", "hardware"), default="all")
+    parser.add_argument("--recording-device")
+    parser.add_argument("--playout-device")
+    parser.add_argument("--capture-core", action="store_true", help="Native/single-instance diagnosis; restricted core stays in isolated /tmp")
     args = parser.parse_args()
-    if args.capture_core and args.scenario != "default-muted":
-        parser.error("core capture requires the single-instance default-muted scenario")
+    if args.capture_core and args.scenario not in ("default-muted", "hardware"):
+        parser.error("core capture requires default-muted or hardware diagnosis")
+    if args.scenario == "hardware" and (not args.recording_device or not args.playout_device):
+        parser.error("hardware test requires explicit enumerated recording and playout IDs")
     if not re.fullmatch(r"[a-zA-Z0-9_.:-]+", args.host) or not re.fullmatch(r"[a-zA-Z0-9_-]+", args.user):
         parser.error("invalid board address")
     if not os.environ.get(args.password_env):
@@ -63,6 +68,19 @@ def main():
     def ssh(command, token=None, timeout=15):
         return subprocess.run(["sshpass", "-e", "ssh"] + common + [target, command],
                               input=token, text=True, capture_output=True, env=env, timeout=timeout)
+
+    def mixer_digest():
+        result = ssh("amixer -c 0 contents && amixer -c 1 contents && amixer -c 2 contents")
+        if result.returncode:
+            raise SmokeFailure("read-only mixer snapshot failed")
+        return hashlib.sha256(result.stdout.encode()).hexdigest()
+
+    def pcm_idle():
+        result = ssh("find /proc/asound -name status -exec cat {} \\;")
+        if result.returncode:
+            raise SmokeFailure("PCM status read failed")
+        states = result.stdout.splitlines()
+        return bool(states) and all(line == "closed" for line in states)
 
     if args.existing_deployment:
         remote = args.existing_deployment
@@ -96,14 +114,33 @@ def main():
     unit_results = {}
     for suite in ([] if args.existing_deployment else suites):
         print("board test: " + suite, file=sys.stderr, flush=True)
-        tested = ssh("LD_LIBRARY_PATH=" + remote + "/lib " + remote + "/bin/rtc_" + suite + "_test", timeout=30)
+        tested = ssh("LD_LIBRARY_PATH=" + remote + "/lib timeout -k 3 20 " + remote + "/bin/rtc_" + suite + "_test", timeout=30)
         unit_results[suite] = tested.returncode == 0
         if tested.returncode:
             raise SmokeFailure("board test failed: " + suite + " (exit " + str(tested.returncode) + ")")
 
     ws = urllib.parse.urlunsplit(("wss" if parsed.scheme == "https" else "ws", parsed.netloc, "/talk/v1/ws", "", ""))
 
-    def client(room, index, unmute):
+    if args.scenario == "devices":
+        before = mixer_digest()
+        command = [remote + "/bin/rtc-cli", "--list-audio-devices", "--audio-backend", "alsa",
+                   "--log-file", remote + "/device-enumeration.log"]
+        listed = ssh("LD_LIBRARY_PATH=" + remote + "/lib timeout -k 3 8 " + shlex.join(command))
+        try:
+            devices = json.loads(listed.stdout)
+        except ValueError:
+            raise SmokeFailure("offline device enumeration failed")
+        unchanged = before == mixer_digest()
+        idle = pcm_idle()
+        report = {"schema": 1, "scenario": "devices", "remote_directory": remote,
+                  "board_tests": unit_results, "enumeration": devices, "mixer_unchanged": unchanged,
+                  "pcm_idle_after": idle, "ok": listed.returncode == 0 and unchanged and idle}
+        args.report.parent.mkdir(parents=True, exist_ok=True)
+        args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(report, indent=2))
+        return 0 if report["ok"] else 1
+
+    def client(room, index, unmute, native=False):
         uid = "rk-audio-" + uuid.uuid4().hex
         query = urllib.parse.urlencode({"uid": uid, "rooms": room})
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -112,21 +149,41 @@ def main():
         if not isinstance(token, str) or not 1 <= len(token) <= 8192:
             raise SmokeFailure("invalid development token response")
         log_file = remote + "/client-" + uuid.uuid4().hex[:12] + "-" + str(index) + ".log"
-        command = [remote + "/bin/rtc-cli", "--audio", "--development-fake-audio",
+        command = [remote + "/bin/rtc-cli", "--audio",
                    "--token-stdin", "--url", ws, "--room", room,
                    "--duration", "12" if unmute else "6",
                    "--log-file", log_file]
+        if native:
+            command += ["--audio-backend", "alsa", "--recording-device", args.recording_device,
+                        "--playout-device", args.playout_device, "--playout-gain", "0.03"]
+        else:
+            command.append("--development-fake-audio")
         if parsed.scheme == "http":
             command.append("--development-allow-ws")
         if unmute:
             command.append("--unmute")
         # A shell-side marker distinguishes SSH exit=255 from the actual child
         # exit status, including signals. Never include the JWT in shell text.
+        events_file=log_file + ".events"
+        errors_file=log_file + ".stderr"
+        capture_core=args.capture_core and (native or args.scenario=="default-muted")
+        timeout_command="timeout -s ABRT -k 3 25 " if capture_core else "timeout -k 3 45 "
         remote_command = ("cd " + remote + " || exit 2; umask 077; ulimit -c " +
-                          ("65536" if args.capture_core else "0") + "; " +
-                          "LD_LIBRARY_PATH=" + remote + "/lib timeout 45 " + shlex.join(command) +
-                          "; rtc_test_exit=$?; printf '\\nRTC_CLIENT_EXIT=%s\\n' \"$rtc_test_exit\"; exit \"$rtc_test_exit\"")
-        completed = ssh(remote_command, token + "\n", timeout=55)
+                          ("65536" if capture_core else "0") + "; " +
+                          "LD_LIBRARY_PATH=" + remote + "/lib " + timeout_command + shlex.join(command) +
+                          " > " + shlex.quote(events_file) + " 2> " + shlex.quote(errors_file) +
+                          "; rtc_test_exit=$?; cat " + shlex.quote(events_file) +
+                          "; cat " + shlex.quote(errors_file) + " >&2; " +
+                          "printf '\\nRTC_CLIENT_EXIT=%s\\n' \"$rtc_test_exit\"; exit \"$rtc_test_exit\"")
+        transport_timed_out=False
+        try:
+            completed = ssh(remote_command, token + "\n", timeout=55)
+        except subprocess.TimeoutExpired as error:
+            # Only output buffers are used: TimeoutExpired.input can contain JWT.
+            def decoded(value):
+                return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else value or ""
+            completed = subprocess.CompletedProcess([],124,decoded(error.stdout),decoded(error.stderr))
+            transport_timed_out=True
         marker = re.search(r"(?m)^RTC_CLIENT_EXIT=([0-9]{1,3})$", completed.stdout)
         remote_exit = int(marker.group(1)) if marker else None
         log_check = ssh("grep -Fq " + shlex.quote('"event":"media.initialized"') + " " + shlex.quote(log_file))
@@ -149,20 +206,49 @@ def main():
         signal_frames = maximum("fake_playout", "signal_frames")
         frequency = maximum("fake_playout", "frequency_hz")
         muted_events = [event["data"].get("muted") for event in events if event.get("name") == "audio.muted"]
+        device_recording = any(item.get("audio_device", {}).get("recording") for item in stats)
+        device_playing = any(item.get("audio_device", {}).get("playing") for item in stats)
+        gain = stats[-1].get("audio_device", {}).get("playout_gain") if stats else None
         ok = (completed.returncode == 0 and remote_exit == 0 and media_log_present and
               "audio.published" in names and "room.left" in names and "error" not in names)
         if unmute:
-            ok = ok and "media.subscribed" in names and sent > 50 and received > 50 and signal_frames > 50 and 420 <= frequency <= 460 and False in muted_events
+            ok = ok and "media.subscribed" in names and sent > 50 and received > 50 and False in muted_events
+            if args.scenario != "hardware":
+                ok = ok and signal_frames > 50 and 420 <= frequency <= 460
+            if native:
+                ok = ok and device_recording and device_playing and gain == 0.03
         else:
             ok = ok and sent == 0 and False not in muted_events
         return {"ok": bool(ok), "exit_code": completed.returncode, "unmute_requested": unmute,
+                "transport_timed_out": transport_timed_out,
                 "remote_exit_code": remote_exit, "log_file": log_file,
                 "media_log_present": media_log_present,
+                "native_audio": native, "recording": device_recording, "playing": device_playing,
+                "playout_gain": gain,
+                "alsa_errors": list(dict.fromkeys(line[:512] for line in completed.stderr.splitlines()
+                                                   if line.startswith("ALSA lib ")))[:12],
                 "sent": sent, "received": received, "signal_frames": signal_frames,
                 "frequency_hz": frequency, "events": names, "stderr_present": bool(completed.stderr)}
 
     room = "rk-audio-" + uuid.uuid4().hex[:20]
     duplex, muted = [], None
+    if args.scenario == "hardware":
+        if not pcm_idle():
+            raise SmokeFailure("board PCM already active; no devices were opened")
+        mixer_before = mixer_digest()
+        print("board test: native ALSA + synthetic peer; digital gain 0.03", file=sys.stderr, flush=True)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(client, room, 0, True, True), pool.submit(client, room, 1, True)]
+            duplex = [future.result() for future in futures]
+        unchanged = mixer_before == mixer_digest()
+        idle = pcm_idle()
+        report = {"schema": 1, "scenario": "hardware", "remote_directory": remote,
+                  "board_tests": unit_results, "duplex": duplex, "mixer_unchanged": unchanged,
+                  "pcm_idle_after": idle, "ok": all(item["ok"] for item in duplex) and unchanged and idle}
+        args.report.parent.mkdir(parents=True, exist_ok=True)
+        args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(report, indent=2))
+        return 0 if report["ok"] else 1
     if args.scenario in ("all", "duplex"):
         print("board test: duplex audio", file=sys.stderr, flush=True)
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:

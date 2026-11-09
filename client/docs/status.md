@@ -1,6 +1,6 @@
 # 实现与验证状态
 
-更新：2026-11-07。
+更新：2026-11-09。
 
 ## 已完成
 
@@ -23,9 +23,11 @@
     源码 pin `d8062b7a74c86028a3a927e76e590f986ce7267b`；已生成 x86_64/ARM64 .so、独立 C 头和 SHA256 manifest。
   - 实际信令 CLI：hello/heartbeat/join/leave/bye，仅接受 stdin 凭证、8s 输入截止时间。
   - 真实服务器确认并修复：最后成员退房先收到 room.closed(empty) 不能被误判为 403。
-- A2 音频代码已接入（板端合成音频双向闭环通过，真实设备待验收）：独立有界媒体 worker、M146 SFU send/recv PC、
+- A2 音频代码已接入（合成闭环及真实声卡采播/RTP 短测通过，声学/AEC 和稳定性未验收）：独立有界媒体 worker、M146 SFU send/recv PC、
   Opus、ADM/APM、采集 gate、显式服务端授权开麦、强制静音/退出保护、周期 RTP/播放统计。
   合成设备仅显式开发 preset 编入；实际设备要求指定 ID。见 [音频阶段](audio-stage.md)。
+- 已加入离线声卡枚举、0..1 数字播放增益（默认 0.1，真板测试 0.03）、设备运行健康检查及
+  媒体回收阶段日志；修复 M146 首个 PC 初始化覆盖设备选择的调用时序。
 
 ## 本分支验证证据
 
@@ -41,10 +43,13 @@
 | `build-rk-audio.sh rk3576-audio` + 本地 CMake install | 通过 | RTC_ENABLE_TEST_AUDIO=OFF；CLI RPATH 为 $ORIGIN/../lib，媒体库为 $ORIGIN；不等同于实际声卡验收 |
 | 板端基础/日志/协议/媒体 worker/真实 M146 后端/SSL 共存/WSS | 12/12 通过 | `/tmp/rtc-rk-audio.7ATKuwyC`；含 Opus SDP、关麦、视频拒绝、SSL context 共存、WSS 证书正反例；不含真实声卡/MPP |
 | 板端两个开麦实例 + 单独默认静音实例 | 通过 | 双向 RTP 502/495 和 501/494；两端 987 信号帧、440Hz；默认静音上行 0；exit=0，无 stderr；三实例媒体日志均落盘 |
+| 离线 ALSA 枚举 | 通过 | 三块声卡可枚举，未启采播，混音器不变、PCM 全关闭 |
+| ES8311 + 合成对端，12 秒、随机房间、数字幅度 0.03 | 单次通过 | `/tmp/rtc-rk-audio.nUErGWzI`，板端 12/12；真实采播运行，RTP 477/502，两进程 exit=0；混音器不变，六个 PCM 全关闭；非声学/AEC 验收 |
 
 新增证据：`build/host-net/Testing/Temporary/LastTest.log`、
 `build/host-net-asan/Testing/Temporary/LastTest.log`、`build/host-net/signaling-smoke.json`、
-`build/rk3576-audio-dev/board-audio-smoke.json`。
+`build/rk3576-audio-dev/board-audio-smoke.json`、
+`build/rk3576-audio-dev/audio-devices.json`、`build/rk3576-audio-dev/native-audio-diagnosis.json`。
 ASan 不代表未插桩的预编译依赖也经过了内存检查。11 项回归包含新的二进制日志 SDK 消费路径。
 宿主平台 TLS 为 OpenSSL 1.1.1f，RK SDK 头文件为 3.2.1；仅记录检测事实，安全补丁/发行准入尚未核查。
 
@@ -60,15 +65,17 @@ ASan 不代表未插桩的预编译依赖也经过了内存检查。11 项回归
 ## 当前尚未交付
 
 - 新客户端真实音视频和 Qt 应用；外部 MPP 解码 + Wayland 真实视频闭环。
-- A2 尚未完成：SFU Opus 双向合成音频短测通过，但真实声卡/AEC、
+- A2 尚未完成：SFU Opus 双向合成音频及 ES8311 采播/RTP 单次短测通过，但真实声学路径/AEC、
   生产会话控制器/C ABI、完整恢复路径尚未验收或接入。
+- 真实声卡曾在退房后的媒体销毁卡住。已清理核实过路径的遗留测试进程、加回收阶段日志和
+  板端硬超时；尚无根因/栈证据，不把后续单次退出成功当作修复。详见 [诊断记录](audio-stage.md)。
 - 正式鉴权/WSS/TURN 部署验收、真实声卡/AEC、长期稳定性、生产容量证明。
 - MPP 池 generation 与分辨率切换的双池过渡：当前 Budget 不提供热替换事务，
   超出预算会安全拒绝；A3 需实现并验收，不能直接释放仍在显示的旧池。
 
 ## 紧接着的实施顺序
 
-1. A2：真实声卡映射/采播/AEC 验证，补齐恢复与 API；已有双向合成音频闭环可供回归。
+1. A2：确认声学路径/AEC，定位间歇性退出卡住并补齐恢复与 API；不重复无界放音测试。
 2. A3：MPP 外部工厂/NativeFrame/WebRTC 调度/Wayland 闭环，优先解决真实混合视频协商。
 3. A4：Qt Store/Presenter/视频宿主接入同一 engine，交付首个可用应用包。
 4. A5–A7：PTT/主持/呼叫、恢复/容量、生产安全与运维准入。
@@ -88,8 +95,8 @@ ASan 不代表未插桩的预编译依赖也经过了内存检查。11 项回归
   后续视频路径须另做实际链接/运行验证，不能扩大此结论。
 - 入房后 255 已定位为真实 SIGSEGV=139；core 显示 BoringSSL 证书生成调用到系统 OpenSSL3 ASN1_item_new。
   已通过独立媒体 DSO/符号隔离修复，自动验证无系统 libssl/libcrypto 依赖及无额外导出，见 [ADR 001](adr/001-isolate-media-tls.md)。
-- 最新板端 12/12、双向合成音频、默认静音、正常退出和媒体日志均通过。
-  测试未操作现有 rk-client 房间，未修改声卡、显示、系统库或服务；未修改 SDK。
+- 已通过板端 12/12、双向合成音频、默认静音和媒体日志检查；最新真实声卡单次短测正常退出，
+  但退出稳定性问题未关闭。测试未操作现有 rk-client 房间，未改混音器、显示、系统库、服务或 SDK。
 
 ## Git 交付
 

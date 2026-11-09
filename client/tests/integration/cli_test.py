@@ -92,13 +92,29 @@ def main():
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen(1)
+    # Give invalid gain otherwise-valid options and a real listening endpoint:
+    # rejection must happen before network activity, not because options lack a URL.
+    listener.settimeout(0.1)
+    url = f"ws://127.0.0.1:{listener.getsockname()[1]}/talk/v1/ws"
+    for gain in ("nan", "inf", "-0.1", "1.1", "0.03oops"):
+        invalid = subprocess.run([sys.argv[1], "--signaling-only", "--token-stdin", "--url", url,
+            "--development-allow-ws", "--room", "test-room", "--playout-gain", gain],
+                                 input="test-token\n", text=True, capture_output=True, timeout=3)
+        assert invalid.returncode == 2
+        try:
+            connection, _ = listener.accept()
+        except socket.timeout:
+            pass
+        else:
+            connection.close()
+            raise AssertionError("invalid gain reached the network")
     listener.settimeout(6)
     failures = []
     worker = threading.Thread(target=fixture, args=(listener, failures), daemon=True)
     worker.start()
     with tempfile.TemporaryDirectory(prefix="rtc-rk-cli-test-") as temporary:
         result = subprocess.run([sys.argv[1], "--signaling-only", "--token-stdin", "--url",
-            f"ws://127.0.0.1:{listener.getsockname()[1]}/talk/v1/ws", "--development-allow-ws",
+            url, "--development-allow-ws", "--playout-gain", "0.03",
             "--room", "test-room", "--duration", "2", "--log-file", str(Path(temporary) / "client.log")],
             input="test-token\n", text=True, capture_output=True, timeout=8)
         events = [json.loads(line)["name"] for line in result.stdout.splitlines()]

@@ -23,7 +23,8 @@ RK 不包含摄像头采集、屏幕采集和视频上行，客户端不依赖 N
 NV12 帧布局校验、解码资源预算、latest-frame mailbox 和 compositor 在途帧租约。
 已新增实际 WS/WSS、双向 RPC、二进制日志 SDK；SFU Opus 音频后端和 CLI 编排代码
 已经接入，板端合成音频双向 SFU 短测、默认静音与日志落盘验证通过。
-真实声卡/AEC、完整恢复及产品 API 尚未验收，不能称为完整 A2 或生产应用。
+真实 ES8311 低音量采播/RTP 短测已通过；实际听音、AEC、退出稳定性、完整恢复及产品 API
+尚未验收，不能称为完整 A2 或生产应用。
 硬解、Wayland 和 UI 尚未接入。
 
 在本目录运行：
@@ -104,6 +105,11 @@ bash scripts/build-rk-audio.sh rk3576-audio-dev # 显式开发版本，包含合
 [ADR 001](docs/adr/001-isolate-media-tls.md)。板端 12/12 通过（含两套 SSL 共存及 WSS 正反例），
 两个实例双向 Opus 收发和约 440Hz 播放信号通过，默认静音上行 0 包，见 [状态](docs/status.md)。
 视频 offer 暂明确返回 488；不会删去 video m-line 假装协商成功。混合房间需等待 A3。
+
+新增离线 `--list-audio-devices` 和 `--playout-gain 0..1`（默认数字幅度 0.1）。
+真实声卡短测使用 0.03，未修改硬件混音器。曾出现一次媒体退出回收卡住，尚未定位根因；
+测试脚本已增加板端硬超时和分阶段回收日志，最近一次正常退出不代表问题已修复。
+命令、证据与限制见 [音频阶段说明](docs/audio-stage.md)。
 
 vcpkg 参考 Windows 工程的环境变量、manifest/baseline、triplet 和独立安装目录策略；
 RK 保留已经验证的 baseline，不照搬 Windows 专用 triplet/FFmpeg 或更换依赖版本。

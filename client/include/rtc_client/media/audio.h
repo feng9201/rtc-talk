@@ -4,6 +4,7 @@
 #include <functional>
 #include <memory>
 #include <stdexcept>
+#include <cmath>
 
 namespace rtc_client::media {
 #if defined(__GNUC__)
@@ -14,7 +15,16 @@ namespace rtc_client::media {
 using Json = protocol::Json;
 struct AudioOptions {
   std::string backend{"alsa"}, recording_device, playout_device;
+  // Digital per-track gain only. Never changes ALSA/Pulse hardware controls.
+  double playout_gain{0.1};
 };
+inline bool valid_playout_gain(double gain) noexcept {
+  return std::isfinite(gain) && gain >= 0.0 && gain <= 1.0;
+}
+inline bool device_running(bool capture_required, bool playout_required,
+                           bool recording, bool playing) noexcept {
+  return (!capture_required || recording) && (!playout_required || playing);
+}
 class RTC_AUDIO_API Error : public std::runtime_error {
  public:
   explicit Error(int code) : std::runtime_error("media operation failed"), code(code) {}
@@ -31,6 +41,7 @@ class Audio {
   virtual void accept(const std::string& answer) = 0;
   virtual Json answer(const std::string& offer) = 0;
   virtual void mute(bool muted) = 0;
+  virtual void set_gain(double gain) = 0;
   virtual Json devices() = 0;
   virtual Json stats() = 0;
 };

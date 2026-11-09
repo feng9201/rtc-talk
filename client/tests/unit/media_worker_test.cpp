@@ -2,6 +2,7 @@
 #include "test.h"
 #include <future>
 #include <thread>
+#include <limits>
 using namespace rtc_client;
 using namespace rtc_client::media;
 using namespace std::chrono_literals;
@@ -14,12 +15,21 @@ class Fake final : public Audio {
   void accept(const std::string&) override {}
   Json answer(const std::string&) override { throw Error(488); }
   void mute(bool muted) override { if(muted)gate_->close(); }
+  void set_gain(double gain) override { if(!valid_playout_gain(gain))throw Error(400); }
   Json devices() override { return {{"devices",true}}; }
   Json stats() override { return {{"stats",true}}; }
  private:
   std::shared_ptr<MicrophoneGate> gate_;
 };
 void run() {
+  CHECK(valid_playout_gain(0.0));CHECK(valid_playout_gain(1.0));CHECK(valid_playout_gain(0.03));
+  CHECK(!valid_playout_gain(-0.1));CHECK(!valid_playout_gain(1.1));
+  CHECK(!valid_playout_gain(std::numeric_limits<double>::quiet_NaN()));
+  CHECK(!valid_playout_gain(std::numeric_limits<double>::infinity()));
+  for(int mask=0;mask<16;++mask) {
+    const bool capture=mask&1, playout=mask&2, recording=mask&4, playing=mask&8;
+    CHECK(device_running(capture,playout,recording,playing)==((!capture||recording)&&(!playout||playing)));
+  }
   asio::io_context io;
   auto guard = asio::make_work_guard(io);
   std::thread control([&] { io.run(); });
