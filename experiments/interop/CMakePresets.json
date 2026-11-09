@@ -1,0 +1,9 @@
+{
+  "version":3,
+  "configurePresets":[
+    {"name":"host","generator":"Unix Makefiles","binaryDir":"${sourceDir}/../../build/experiments/interop-host","cacheVariables":{"CMAKE_BUILD_TYPE":"Release","CMAKE_TOOLCHAIN_FILE":"$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake","VCPKG_MANIFEST_INSTALL":"OFF","VCPKG_TARGET_TRIPLET":"x64-linux","VCPKG_INSTALLED_DIR":"${sourceDir}/../../build/host-net/vcpkg_installed"}},
+    {"name":"rk3576-dev","inherits":"host","binaryDir":"${sourceDir}/../../build/experiments/interop-rk3576","cacheVariables":{"VCPKG_TARGET_TRIPLET":"arm64-rk3576","VCPKG_INSTALLED_DIR":"${sourceDir}/../../build/rk3576-net/vcpkg_installed","VCPKG_OVERLAY_TRIPLETS":"${sourceDir}/../../cmake/triplets","VCPKG_CHAINLOAD_TOOLCHAIN_FILE":"${sourceDir}/../../cmake/toolchain-rk3576.cmake","RK3576_HOST":"$env{RK3576_HOST}","WEBRTC_SOURCE_DIR":"$env{WEBRTC_SOURCE_DIR}","WEBRTC_BUILD_DIR":"$env{WEBRTC_BUILD_DIR}","RTC_EXPERIMENT_WITH_WEBRTC":"ON","RTC_ENABLE_TEST_AUDIO":"ON"}}
+  ],
+  "buildPresets":[{"name":"host","configurePreset":"host","jobs":4},{"name":"rk3576-dev","configurePreset":"rk3576-dev","jobs":2}],
+  "testPresets":[{"name":"host","configurePreset":"host","output":{"outputOnFailure":true}}]
+}
