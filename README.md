@@ -384,6 +384,12 @@ Release 构建会生成主程序、Engine 和捕获 DLL 的 PDB，分析时保�
 
 ## 13. 文档索引
 
+共享文档库：[rtc-talk-docs](https://github.com/feng9201/rtc-talk-docs)，已作为本分支的 Git 子模块接入。
+检出工程后执行 `git submodule update --init --recursive`。
+Windows 最新状态见 [共享交接](rtc-talk-docs/handoff/win/handoff.md)、
+[计划方案](rtc-talk-docs/plan/win/README.md)及 [Wiki](rtc-talk-docs/wiki/win/wiki.md)。
+下列本地文件保留供历史追溯；跨端协作时维护共享文档，先推送文档库提交，再更新本分支子模块指针。
+
 - 需求和交付边界：[docs/requirements.md](docs/requirements.md)
 - 构建和测试：[docs/build-and-test.md](docs/build-and-test.md)
 - 架构总览：[docs/architecture/README.md](docs/architecture/README.md)
