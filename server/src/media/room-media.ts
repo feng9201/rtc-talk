@@ -34,6 +34,7 @@ interface Slot {
   kind: 'audio' | 'video';
   closed: boolean;
   consumer?: ms.Consumer;
+  reservation?: symbol;
   producerId?: string;
   uid?: string;
   source?: 'mic' | 'camera' | 'screen';
@@ -92,6 +93,7 @@ export class PeerMedia {
   private remoteIceUfrag = '';
   private pendingSendRestart = false;
   private readonly slots: Slot[] = [];
+  private readonly pendingConsumers = new Map<string, symbol>();
   private nextMid = 0;
   private sdpVersion = 0;
   private readonly sessionId = String(Math.floor(Math.random() * 1e9));
@@ -256,10 +258,12 @@ export class PeerMedia {
   }
 
   unsubscribe(producerId: string): void {
+    this.pendingConsumers.delete(producerId);
     const slot = this.slots.find((s) => s.producerId === producerId && !s.closed);
     if (!slot) return;
     slot.consumer?.close();
     slot.consumer = undefined;
+    slot.reservation = undefined;
     slot.closed = true;
     slot.producerId = undefined;
     this.schedule();
@@ -300,6 +304,7 @@ export class PeerMedia {
 
   close(): void {
     this.closed = true;
+    this.pendingConsumers.clear();
     if (this.timer) clearTimeout(this.timer);
     for (const s of this.slots) s.consumer?.close();
     for (const p of this.producers.values()) p.close();
@@ -336,44 +341,64 @@ export class PeerMedia {
   }
 
   private async openConsumer(producer: ms.Producer, fromUid: string): Promise<void> {
-    if (this.closed || producer.closed) return;
-    const recv = await this.ensureRecv();
-    const slot = this.slots.find((s) => s.closed && s.kind === producer.kind);
-    const mid = slot?.mid ?? String(this.nextMid++);
-    const consumer = await recv.consume({
-      producerId: producer.id,
-      rtpCapabilities: recvCaps(this.router),
-      paused: true,
-      mid,
-      appData: { uid: fromUid },
-    });
-    consumer.on('producerclose', () => {
-      const current = this.slots.find((s) => s.consumer === consumer);
-      if (!current || current.closed) return;
-      current.closed = true;
-      current.consumer = undefined;
-      current.producerId = undefined;
-      this.schedule();
-    });
-    const source = trackSource(producer);
-    if (slot) {
-      slot.closed = false;
-      slot.consumer = consumer;
-      slot.producerId = producer.id;
-      slot.uid = fromUid;
-      slot.source = source;
-    } else {
-      this.slots.push({
-        mid,
-        kind: producer.kind === 'video' ? 'video' : 'audio',
+    if (this.closed || producer.closed || this.pendingConsumers.has(producer.id)) return;
+    const reservation = Symbol(producer.id);
+    this.pendingConsumers.set(producer.id, reservation);
+    let slot: Slot | undefined;
+    const current = () => !this.closed && !producer.closed && this.pendingConsumers.get(producer.id) === reservation;
+    const release = () => {
+      if (slot?.reservation !== reservation) return;
+      slot.closed = true;
+      slot.consumer = undefined;
+      slot.producerId = undefined;
+      slot.uid = undefined;
+      slot.source = undefined;
+      slot.reservation = undefined;
+    };
+    try {
+      const recv = await this.ensureRecv();
+      if (this.closed) recv.close();
+      if (!current()) return;
+      if (this.slots.some((s) => !s.closed && s.producerId === producer.id)) return;
+      slot = this.slots.find((s) => s.closed && s.kind === producer.kind);
+      if (!slot) {
+        slot = { mid: String(this.nextMid++), kind: producer.kind, closed: true };
+        this.slots.push(slot);
+      }
+      // Reserve before consume yields. A unique token also rejects late results
+      // after unsubscribe/reuse, even when the same producer is subscribed again.
+      Object.assign(slot, {
         closed: false,
-        consumer,
         producerId: producer.id,
         uid: fromUid,
-        source,
+        source: trackSource(producer),
+        reservation,
       });
+      const consumer = await recv.consume({
+        producerId: producer.id,
+        rtpCapabilities: recvCaps(this.router),
+        paused: true,
+        mid: slot.mid,
+        appData: { uid: fromUid },
+      });
+      if (!current() || slot.reservation !== reservation || consumer.closed) {
+        consumer.close();
+        release();
+        return;
+      }
+      slot.consumer = consumer;
+      consumer.on('producerclose', () => {
+        if (slot?.consumer !== consumer || slot.reservation !== reservation) return;
+        release();
+        this.schedule();
+      });
+      this.schedule();
+    } catch (err) {
+      release();
+      throw err;
+    } finally {
+      if (this.pendingConsumers.get(producer.id) === reservation) this.pendingConsumers.delete(producer.id);
     }
-    this.schedule();
   }
 
   private schedule(): void {
