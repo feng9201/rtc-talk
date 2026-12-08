@@ -88,6 +88,8 @@ bool CollectPeerMediaStats(
       video.bytes = stats->bytes_sent.value_or(0);
       if (stats->frames_encoded) video.frames = *stats->frames_encoded;
       if (stats->key_frames_encoded) video.key_frames = *stats->key_frames_encoded;
+      video.total_encode_time_s = stats->total_encode_time.value_or(-1);
+      video.total_packet_send_delay_s = stats->total_packet_send_delay.value_or(-1);
       video.nack = stats->nack_count.value_or(0);
       video.pli = stats->pli_count.value_or(0);
       video.fir = stats->fir_count.value_or(0);
@@ -130,6 +132,14 @@ bool CollectPeerMediaStats(
       if (stats->frames_decoded) video.frames = *stats->frames_decoded;
       if (stats->key_frames_decoded) video.key_frames = *stats->key_frames_decoded;
       if (stats->frames_received) video.frames_received = *stats->frames_received;
+      video.total_decode_time_s = stats->total_decode_time.value_or(-1);
+      video.total_processing_delay_s = stats->total_processing_delay.value_or(-1);
+      video.jitter_buffer_delay_s = stats->jitter_buffer_delay.value_or(-1);
+      video.jitter_buffer_target_delay_s = stats->jitter_buffer_target_delay.value_or(-1);
+      if (stats->jitter_buffer_emitted_count) {
+        video.jitter_buffer_emitted_count = *stats->jitter_buffer_emitted_count;
+      }
+      if (stats->frames_dropped) video.frames_dropped = *stats->frames_dropped;
       video.nack = stats->nack_count.value_or(0);
       video.pli = stats->pli_count.value_or(0);
       video.fir = stats->fir_count.value_or(0);

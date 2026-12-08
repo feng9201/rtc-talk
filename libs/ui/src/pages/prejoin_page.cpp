@@ -3,6 +3,7 @@
 #include "rtcwin/muxplayer_adapter/mux_video_surface.h"
 #include "rtcwin/ui/theme/theme.h"
 #include "rtcwin/ui/widgets/pill.h"
+#include <QCoreApplication>
 #include "rtcwin/ui/widgets/segmented_control.h"
 
 #include <QCheckBox>
@@ -91,6 +92,8 @@ QWidget* PrejoinPage::BuildHeader() {
   titles->addWidget(Label(QStringLiteral("生产桌面客户端 · Windows"),
                           QStringLiteral("AppSubtitle"), header));
   layout->addLayout(titles);
+  layout->addWidget(Label(QStringLiteral("v%1").arg(QCoreApplication::applicationVersion()),
+                          QStringLiteral("AppVersion"), header));
   layout->addStretch(1);
   layout->addWidget(new Pill(QStringLiteral("1 连接配置"),
                              QStringLiteral("stepActive"), header));

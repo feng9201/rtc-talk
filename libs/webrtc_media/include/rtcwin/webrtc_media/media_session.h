@@ -97,6 +97,14 @@ struct VideoRtpStats {
   std::uint32_t nack = 0;
   std::uint32_t pli = 0;
   std::uint32_t fir = 0;
+  double total_encode_time_s = -1;
+  double total_packet_send_delay_s = -1;
+  double total_decode_time_s = -1;
+  double total_processing_delay_s = -1;
+  double jitter_buffer_delay_s = -1;
+  double jitter_buffer_target_delay_s = -1;
+  std::int64_t jitter_buffer_emitted_count = -1;
+  std::int64_t frames_dropped = -1;
 };
 
 struct RemoteVideoStats {

@@ -17,6 +17,7 @@
 #include <QUrlQuery>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <utility>
 
@@ -319,10 +320,6 @@ void CAbiEngineClient::ApplyJoinData(const QJsonObject& data,
     snapshot_.media_enabled =
         data.value(QStringLiteral("media_enabled")).toBool(false);
   }
-  if (!preserve_media) {
-    snapshot_.media_mode =
-        data.value(QStringLiteral("media_mode")).toString().toStdString();
-  }
   QJsonObject room = data.value(QStringLiteral("room")).toObject();
   QJsonArray peers = data.value(QStringLiteral("peers")).toArray();
   QJsonObject floor = data.value(QStringLiteral("floor")).toObject();
@@ -339,6 +336,12 @@ void CAbiEngineClient::ApplyJoinData(const QJsonObject& data,
     if (snapshot.contains(QStringLiteral("floor"))) {
       floor = snapshot.value(QStringLiteral("floor")).toObject();
     }
+  }
+  const auto mode = data.value(QStringLiteral("media_mode")).toString(
+      data.value(QStringLiteral("room")).toObject()
+          .value(QStringLiteral("media_mode")).toString());
+  if (mode == QStringLiteral("p2p") || mode == QStringLiteral("sfu")) {
+    snapshot_.media_mode = mode.toStdString();
   }
   if (!room.value(QStringLiteral("room_id")).toString().isEmpty()) {
     snapshot_.room_id =
@@ -498,8 +501,11 @@ void CAbiEngineClient::ApplyRoomNotification(const QString& method,
     ApplyPolicy(policy, &snapshot_.policy);
     snapshot_.talk_mode = snapshot_.policy.talk_mode;
   } else if (method == QStringLiteral("room.mediaMode")) {
-    snapshot_.media_mode =
-        data.value(QStringLiteral("mode")).toString().toStdString();
+    const auto mode = data.value(QStringLiteral("mode")).toString(
+        data.value(QStringLiteral("media_mode")).toString());
+    if (mode == QStringLiteral("p2p") || mode == QStringLiteral("sfu")) {
+      snapshot_.media_mode = mode.toStdString();
+    }
   } else if (method == QStringLiteral("floor.state")) {
     snapshot_.floor.holder_uid =
         data.value(QStringLiteral("holder")).toString().toStdString();
@@ -589,6 +595,19 @@ void CAbiEngineClient::ApplyRoomNotification(const QString& method,
     emit Left();
     return;
   } else if (method == QStringLiteral("session.closed")) {
+    if (data.value(QStringLiteral("reason")).toString() ==
+        QStringLiteral("forced_p2p")) {
+      snapshot_ = {};
+      emit SnapshotChanged(snapshot_);
+      emit Left();
+      domain::AppError error;
+      error.domain = domain::ErrorDomain::Session;
+      error.code = 409;
+      error.operation = "session.mediaMode";
+      error.message = data.value(QStringLiteral("message")).toString().toStdString();
+      emit ErrorOccurred(error);
+      return;
+    }
     if (data.value(QStringLiteral("reason")).toString() ==
         QStringLiteral("resume_expired")) {
       domain::AppError error;
@@ -837,7 +856,10 @@ void CAbiEngineClient::OnRemoteFrame(void* userdata,
                                      const rtcwin_frame_view* frame) {
   auto* context = static_cast<CallbackContext*>(userdata);
   if (context == nullptr || context->self == nullptr || frame == nullptr) return;
+  const auto received_us = std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
   domain::VideoFrame copied = CopyFrame(*frame);
+  copied.client_received_us = received_us;
   if (copied.width <= 0 || copied.y.empty()) return;
   if (copied.uid.empty()) return;
 
@@ -857,7 +879,10 @@ void CAbiEngineClient::OnLocalFrame(void* userdata,
                                     const rtcwin_frame_view* frame) {
   auto* context = static_cast<CallbackContext*>(userdata);
   if (context == nullptr || context->self == nullptr || frame == nullptr) return;
+  const auto received_us = std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
   domain::VideoFrame copied = CopyFrame(*frame);
+  copied.client_received_us = received_us;
   if (copied.width <= 0 || copied.y.empty()) return;
 
   CAbiEngineClient* self = context->self;

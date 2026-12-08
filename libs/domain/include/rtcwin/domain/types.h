@@ -240,6 +240,8 @@ struct VideoFrame {
   std::vector<std::uint8_t> u;
   std::vector<std::uint8_t> v;
   std::int64_t timestamp_us = 0;
+  // Process-local callback arrival time, separate from the media timestamp.
+  std::int64_t client_received_us = 0;
 };
 
 struct MediaStats {

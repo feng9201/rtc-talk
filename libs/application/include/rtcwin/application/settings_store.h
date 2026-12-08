@@ -9,7 +9,7 @@ namespace rtcwin::application {
 class SettingsStore {
  public:
   explicit SettingsStore(QString file_path = {});
-  ~SettingsStore();
+  ~SettingsStore() = default;
 
   SettingsStore(const SettingsStore&) = delete;
   SettingsStore& operator=(const SettingsStore&) = delete;
@@ -19,8 +19,7 @@ class SettingsStore {
             QString* error = nullptr) const;
 
  private:
-  class Impl;
-  Impl* impl_;
+  QString file_path_;
 };
 
 }  // namespace rtcwin::application

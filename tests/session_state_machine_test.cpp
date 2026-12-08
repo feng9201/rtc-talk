@@ -76,6 +76,19 @@ int main() {
   Expect(state.snapshot().phase == SessionPhase::Disconnected,
          "phase is not disconnected");
 
+  const auto forced = state.BeginConnect(303, true);
+  Expect(state.snapshot().force_p2p, "forced P2P preference was lost");
+  Expect(state.MarkSignalingReady(forced) && state.MarkJoiningRoom(forced),
+         "forced P2P setup failed");
+  Expect(!state.MarkJoined(forced, SessionMediaMode::Sfu, true),
+         "forced P2P accepted an SFU room");
+  Expect(state.MarkJoined(forced, SessionMediaMode::P2p, true),
+         "forced P2P could not join P2P");
+  Expect(!state.SetMediaMode(forced, SessionMediaMode::Sfu),
+         "forced P2P silently fell back to SFU");
+  state.BeginConnect(404);
+  Expect(!state.snapshot().force_p2p, "next automatic join retained forced P2P");
+
   if (failures != 0) {
     std::cerr << failures << " state machine test(s) failed\n";
     return 1;

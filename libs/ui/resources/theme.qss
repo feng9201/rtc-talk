@@ -565,7 +565,7 @@ QLabel#AppName {
     font-size: 15px;
     font-weight: 600;
 }
-QLabel#AppSubtitle {
+QLabel#AppSubtitle, QLabel#AppVersion {
     color: #8a9aa8;
     font-size: 12px;
 }

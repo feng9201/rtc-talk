@@ -81,6 +81,23 @@ int main() {
   Expect(monitor.StateFor(peer_camera, 9000) == FrameHealthState::Removed,
          "peerLeft did not remove its video stream state");
 
+  snapshot.camera_on = true;
+  snapshot.sharing = true;
+  snapshot.streams = {{"1", "u-self", VideoSource::Camera, true, false, 0},
+                      {"2", "u-self", VideoSource::Screen, false, false, 0}};
+  monitor.Sync(snapshot);
+  monitor.NoteFrame(screen, "2", 10000);
+  monitor.Sync(snapshot);
+  Expect(monitor.StateFor(camera, 10000) == FrameHealthState::Paused &&
+             monitor.StateFor(screen, 10000) == FrameHealthState::Healthy,
+         "camera pause contaminated concurrent screen health");
+  snapshot.streams.front().producer_paused = false;
+  snapshot.streams.back().producer_paused = true;
+  monitor.Sync(snapshot);
+  Expect(monitor.StateFor(camera, 10000) == FrameHealthState::Waiting &&
+             monitor.StateFor(screen, 10000) == FrameHealthState::Paused,
+         "screen pause contaminated concurrent camera health");
+
   if (failures != 0) {
     std::cerr << failures << " frame health test(s) failed\n";
     return 1;

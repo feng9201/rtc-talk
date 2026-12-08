@@ -42,6 +42,7 @@ class MuxVideoSurface final : public QWidget {
   GLPlayWidget* gl_widget_ = nullptr;
   bool opened_ = false;
   bool has_frame_ = false;
+  std::int64_t last_timing_log_us_ = 0;
   int frame_width_ = 0;
   int frame_height_ = 0;
   int corner_radius_ = 0;

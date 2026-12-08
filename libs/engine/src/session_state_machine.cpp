@@ -4,12 +4,14 @@
 
 namespace rtcwin::engine {
 
-std::uint64_t SessionStateMachine::BeginConnect(std::uint64_t command_id) {
+std::uint64_t SessionStateMachine::BeginConnect(std::uint64_t command_id,
+                                               bool force_p2p) {
   std::lock_guard<std::mutex> lock(mutex_);
   ++state_.generation;
   state_.phase = SessionPhase::Connecting;
   state_.media_mode = SessionMediaMode::Unknown;
   state_.media_enabled = false;
+  state_.force_p2p = force_p2p;
   pending_join_command_ = command_id;
   return state_.generation;
 }
@@ -59,7 +61,8 @@ bool SessionStateMachine::MarkJoined(std::uint64_t generation,
                                      SessionMediaMode mode,
                                      bool media_enabled) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (generation != state_.generation ||
+  if ((state_.force_p2p && mode != SessionMediaMode::P2p) ||
+      generation != state_.generation ||
       (state_.phase != SessionPhase::JoiningRoom &&
        state_.phase != SessionPhase::SignalingReady)) {
     return false;
@@ -108,7 +111,8 @@ bool SessionStateMachine::SetMediaEnabled(std::uint64_t generation,
 bool SessionStateMachine::SetMediaMode(std::uint64_t generation,
                                        SessionMediaMode mode) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (generation != state_.generation ||
+  if ((state_.force_p2p && mode != SessionMediaMode::P2p) ||
+      generation != state_.generation ||
       state_.phase == SessionPhase::Disconnected ||
       state_.phase == SessionPhase::Failed) {
     return false;

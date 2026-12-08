@@ -58,20 +58,12 @@ void FrameHealthMonitor::Sync(const domain::SessionSnapshot& snapshot) {
   const auto observe_member =
       [this, &observed, &stream_paused](const std::string& uid,
                                         bool camera_on, bool screen_on) {
-        if (camera_on) {
-          const domain::VideoStreamKey key{uid,
-                                           domain::VideoSource::Camera};
-          const std::string name = domain::VideoStreamKeyName(key);
-          observed.insert(name);
-          Entry& entry = streams_[name];
-          entry.key = key;
-          const auto paused = stream_paused.find(name);
-          entry.producer_paused =
-              paused != stream_paused.end() ? paused->second : false;
-        }
-        if (screen_on) {
-          const domain::VideoStreamKey key{uid,
-                                           domain::VideoSource::Screen};
+        for (const auto source : {domain::VideoSource::Camera,
+                                   domain::VideoSource::Screen}) {
+          const bool enabled = source == domain::VideoSource::Camera
+                                   ? camera_on : screen_on;
+          if (!enabled) continue;
+          const domain::VideoStreamKey key{uid, source};
           const std::string name = domain::VideoStreamKeyName(key);
           observed.insert(name);
           Entry& entry = streams_[name];

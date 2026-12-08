@@ -9,6 +9,7 @@
 #include "rtcwin/ui/widgets/segmented_control.h"
 
 #include <QDateTime>
+#include <QCoreApplication>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -95,6 +96,9 @@ QWidget* RoomPage::BuildHeader() {
                           QStringLiteral("RoomId"), header);
   title_line->addWidget(room_title_);
   title_line->addWidget(room_id_);
+  title_line->addWidget(theme::Label(
+      QStringLiteral("v%1").arg(QCoreApplication::applicationVersion()),
+      QStringLiteral("AppVersion"), header));
   title_line->addStretch(1);
   titles->addLayout(title_line);
 
@@ -111,6 +115,7 @@ QWidget* RoomPage::BuildHeader() {
 
   media_mode_ = new Pill(QStringLiteral("模式 —"),
                          QStringLiteral("default"), header);
+  media_mode_->setObjectName(QStringLiteral("MediaMode"));
   member_count_ = new Pill(QStringLiteral("0 人"),
                            QStringLiteral("default"), header);
   clock_ = new Pill(QStringLiteral("00:00:00"),

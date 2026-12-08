@@ -22,6 +22,8 @@
 
 #include "h264_bitstream.h"
 #include "rtc_base/logging.h"
+#include "rtc_base/time_utils.h"
+#include "rtcwin/log_adapter/log_api.h"
 #include "third_party/libyuv/include/libyuv/convert.h"
 
 namespace rtcwin::webrtc_media {
@@ -169,6 +171,16 @@ class MfH264Encoder::Impl {
       attributes->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
     }
 
+    ComPtr<ICodecAPI> codec;
+    // The MFT latches its buffering mode when media types are negotiated.
+    if (FAILED(transform.As(&codec)) ||
+        !SetCodecBool(codec.Get(), CODECAPI_AVLowLatencyMode, true)) {
+      rtcwin_log_write(RTCWIN_LOG_ERROR, __FILE__, __LINE__, __func__,
+                       "MF H.264 encoder could not enable low-latency mode");
+      return false;
+    }
+    SetCodecUint(codec.Get(), CODECAPI_AVEncMPVDefaultBPictureCount, 0);
+
     ComPtr<IMFMediaType> output;
     if (FAILED(::MFCreateMediaType(&output))) {
       return false;
@@ -203,10 +215,7 @@ class MfH264Encoder::Impl {
       return false;
     }
 
-    ComPtr<ICodecAPI> codec;
-    if (SUCCEEDED(transform.As(&codec))) {
-      codec_ = codec;
-    }
+    codec_ = codec;
 
     width_ = width;
     height_ = height;
@@ -246,6 +255,7 @@ class MfH264Encoder::Impl {
     sps_.clear();
     pps_.clear();
     ready_.clear();
+    last_timing_log_us_ = 0;
   }
 
   bool opened() const { return transform_ != nullptr; }
@@ -335,8 +345,24 @@ class MfH264Encoder::Impl {
       return false;
     }
     if (!ready_.empty()) {
-      *out = std::move(ready_.front().first);
-      *keyframe = ready_.front().second;
+      const auto& encoded = ready_.front();
+      const auto now_us = webrtc::TimeMicros();
+      if (now_us - last_timing_log_us_ >= 5000000) {
+        const double age_ms = encoded.sample_time_us >= 0 &&
+                                      encoded.sample_time_us <= now_us
+                                  ? (now_us - encoded.sample_time_us) / 1000.0
+                                  : -1;
+        const auto message = "mf encoder timing size=" +
+            std::to_string(width_) + "x" + std::to_string(height_) +
+            " fps=" + std::to_string(fps_) +
+            " output_age_ms=" + std::to_string(age_ms) +
+            " ready_frames=" + std::to_string(ready_.size());
+        rtcwin_log_write(RTCWIN_LOG_INFO, __FILE__, __LINE__, __func__,
+                         message.c_str());
+        last_timing_log_us_ = now_us;
+      }
+      *out = std::move(ready_.front().data);
+      *keyframe = encoded.keyframe;
       ready_.pop_front();
     }
     return true;
@@ -351,8 +377,6 @@ class MfH264Encoder::Impl {
                  static_cast<uint32_t>(bitrate_));
     SetCodecUint(api, CODECAPI_AVEncMPVGOPSize,
                  static_cast<uint32_t>(fps_ * 2));
-    SetCodecUint(api, CODECAPI_AVEncMPVDefaultBPictureCount, 0);
-    SetCodecBool(api, CODECAPI_AVLowLatencyMode, true);
     SetCodecBool(api, CODECAPI_AVEncH264CABACEnable, false);
   }
 
@@ -454,7 +478,10 @@ class MfH264Encoder::Impl {
       if (idr && !ContainsNalType(annexb, 7) && !sps_.empty()) {
         annexb = sps_ + pps_ + annexb;
       }
-      ready_.emplace_back(std::move(annexb), idr);
+      LONGLONG sample_time = 0;
+      const auto sample_time_us = SUCCEEDED(sample->GetSampleTime(&sample_time))
+                                      ? sample_time / kHundredNsPerUs : -1;
+      ready_.push_back({std::move(annexb), idr, sample_time_us});
     }
   }
 
@@ -468,7 +495,13 @@ class MfH264Encoder::Impl {
   int64_t next_timestamp_ = 0;
   std::string sps_;
   std::string pps_;
-  std::deque<std::pair<std::string, bool>> ready_;
+  struct EncodedOutput {
+    std::string data;
+    bool keyframe;
+    int64_t sample_time_us;
+  };
+  std::deque<EncodedOutput> ready_;
+  int64_t last_timing_log_us_ = 0;
 };
 
 MfH264Encoder::MfH264Encoder() : impl_(std::make_unique<Impl>()) {}

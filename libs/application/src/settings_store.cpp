@@ -3,6 +3,7 @@
 #include "rtcwin/application/token_credential_store.h"
 
 #include <QSettings>
+#include <utility>
 
 namespace rtcwin::application {
 namespace {
@@ -53,19 +54,11 @@ domain::TalkMode ParseTalkMode(const QString& value) {
 
 }  // namespace
 
-class SettingsStore::Impl {
- public:
-  explicit Impl(QString path) : path(std::move(path)) {}
-  QString path;
-};
-
 SettingsStore::SettingsStore(QString file_path)
-    : impl_(new Impl(std::move(file_path))) {}
-
-SettingsStore::~SettingsStore() { delete impl_; }
+    : file_path_(std::move(file_path)) {}
 
 domain::PrejoinOptions SettingsStore::Load(QString* error) const {
-  QSettings settings(impl_->path, QSettings::IniFormat);
+  QSettings settings(file_path_, QSettings::IniFormat);
   domain::PrejoinOptions result;
   result.signaling_url =
       settings.value(QStringLiteral("connection/url")).toString().toStdString();
@@ -121,7 +114,7 @@ domain::PrejoinOptions SettingsStore::Load(QString* error) const {
 
 bool SettingsStore::Save(const domain::PrejoinOptions& options,
                          QString* error) const {
-  QSettings settings(impl_->path, QSettings::IniFormat);
+  QSettings settings(file_path_, QSettings::IniFormat);
   settings.setValue(QStringLiteral("connection/url"),
                     QString::fromStdString(options.signaling_url));
   settings.setValue(QStringLiteral("connection/user_id"),

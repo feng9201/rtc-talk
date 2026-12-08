@@ -24,6 +24,15 @@ std::string ResponseMessage(const Json& result) {
       .value("msg", std::string("信令请求失败"));
 }
 
+bool HasP2pAllocation(const Json& data) {
+  const Json allocation = data.value("p2p", Json::object());
+  if (!allocation.is_object()) return false;
+  const Json session = allocation.value("session", Json());
+  const Json peer = allocation.value("peer", Json());
+  return session.is_string() && !session.get_ref<const std::string&>().empty() &&
+         peer.is_string() && !peer.get_ref<const std::string&>().empty();
+}
+
 std::vector<webrtc_media::IceServer> ParseIceServers(const Json& value) {
   std::vector<webrtc_media::IceServer> result;
   if (!value.is_array()) return result;
@@ -143,7 +152,8 @@ struct SessionController::Impl {
       has_joined_ = false;
       reconnect_controller_.Reset();
     }
-    const std::uint64_t generation = context.session.BeginConnect(command.id);
+    const std::uint64_t generation =
+        context.session.BeginConnect(command.id, media_mode == "p2p");
     context.media.Configure(media_config, uid);
     context.media.Reset();
     Notify("session.state",
@@ -163,12 +173,33 @@ struct SessionController::Impl {
       });
     };
 
+    const auto reject_forced_p2p = [this, generation, room_id, fail_session] {
+      if (!context.session.IsCurrent(generation)) return;
+      const std::string message =
+          "强制 P2P 模式与服务端返回的房间模式或分配不一致，已退出房间";
+      LOG_WARN("forced p2p rejected room={} generation={}", room_id, generation);
+      context.signaling.Request(
+          "room.leave", Json{{"room_id", room_id}},
+          [this, generation](Json) {
+            if (context.session.IsGeneration(generation) &&
+                !context.session.IsCurrent(generation)) {
+              context.signaling.Dispose();
+            }
+          });
+      const bool joined = has_joined_;
+      fail_session(409, message);
+      if (joined) {
+        Notify("session.closed",
+               Json{{"reason", "forced_p2p"}, {"message", message}});
+      }
+    };
+
     connection_attempt_ = [this, generation, url, token, uid, room_id, display,
                            media_mode, talk_mode, audio_requested,
-                           fail_session] {
+                           fail_session, reject_forced_p2p] {
     signaling::SignalingClient::Handlers handlers;
     handlers.on_open = [this, generation, uid, room_id, display, media_mode,
-                        talk_mode, audio_requested, fail_session] {
+                        talk_mode, audio_requested, fail_session, reject_forced_p2p] {
       if (!context.session.IsCurrent(generation)) return;
       Json hello = {
           {"client",
@@ -190,7 +221,7 @@ struct SessionController::Impl {
       context.signaling.Request(
           "session.hello", hello,
           [this, generation, uid, room_id, display, media_mode, talk_mode,
-           audio_requested, fail_session](Json result) {
+           audio_requested, fail_session, reject_forced_p2p](Json result) {
             if (!context.session.IsCurrent(generation)) return;
             if (!result.value("ok", false)) {
               if (context.session.snapshot().phase ==
@@ -213,6 +244,12 @@ struct SessionController::Impl {
                 hello_data.value("ice_servers", Json::array())));
             const bool resumed = hello_data.value("resumed", false);
             if (resumed) {
+              const Json resumed_room = hello_data.value("room", Json::object());
+              if (media_mode == "p2p" &&
+                  resumed_room.value("media_mode", std::string()) != "p2p") {
+                reject_forced_p2p();
+                return;
+              }
               reconnect_controller_.Reset();
               if (!context.session.MarkSignalingReady(generation) ||
                   !context.session.MarkResumed(generation)) {
@@ -249,7 +286,7 @@ struct SessionController::Impl {
             context.signaling.Request(
                 "room.join", join,
                 [this, generation, room_id, media_mode,
-                 fail_session](Json joined) {
+                 fail_session, reject_forced_p2p](Json joined) {
                   if (!context.session.IsCurrent(generation)) return;
                   if (!joined.value("ok", false)) {
                     fail_session(ResponseCode(joined),
@@ -257,6 +294,13 @@ struct SessionController::Impl {
                     return;
                   }
                   const Json data = joined.value("data", Json::object());
+                  if (media_mode == "p2p" &&
+                      (data.value("media_mode", std::string()) != "p2p" ||
+                       (!data.value("peers", Json::array()).empty() &&
+                        !HasP2pAllocation(data)))) {
+                    reject_forced_p2p();
+                    return;
+                  }
                   LOG_INFO("room join ok room={} media_mode={} peers={}",
                            room_id,
                            data.value("media_mode", std::string("sfu")),
@@ -288,11 +332,28 @@ struct SessionController::Impl {
           });
     };
 
-    handlers.on_message = [this, generation](Json message) {
+    handlers.on_message = [this, generation, media_mode, reject_forced_p2p](Json message) {
       if (!context.session.IsCurrent(generation)) return;
       const std::string type = message.value("type", std::string());
       const std::string method = message.value("method", std::string());
       const Json data = message.value("data", Json::object());
+      if (media_mode == "p2p") {
+        const std::string mode =
+            data.value("mode", data.value("media_mode", std::string()));
+        const bool incompatible =
+            method == "sfu.offer" ||
+            (method == "room.mediaMode" && mode != "p2p") ||
+            (type == "req" && method == "room.mediaMode" &&
+             !HasP2pAllocation(data));
+        if (incompatible) {
+          if (type == "req") {
+            context.signaling.Send(signaling::Failure(
+                message.value("id", std::string()), 409, "客户端要求强制 P2P，拒绝 SFU"));
+          }
+          reject_forced_p2p();
+          return;
+        }
+      }
       if (type == "req") {
         const std::string request_id = message.value("id", std::string());
         if (method == "room.mediaMode") {
@@ -626,6 +687,8 @@ struct SessionController::Impl {
     }
     if (!context.session.SetMediaEnabled(generation, initialized)) return;
     Json response = data;
+    response["media_mode"] =
+        SessionStateMachine::MediaModeName(context.session.media_mode());
     response["media_enabled"] = initialized;
     response["generation"] = generation;
     if (command_id != 0) {

@@ -833,6 +833,17 @@ struct MediaOrchestrator::Impl {
           video.packets, video.bytes, video.frames, video.key_frames,
           video.frames_received, video.nack, video.pli, video.fir,
           status.sfu_paused, video.width, video.height);
+      LOG_INFO(
+          "video timing cumulative generation={} pc={} direction={} mid={} ssrc={} "
+          "frames={} packets={} total_encode_s={} total_send_delay_s={} "
+          "total_decode_s={} total_processing_s={} jitter_buffer_delay_s={} "
+          "jitter_buffer_target_s={} jitter_buffer_emitted={} frames_dropped={}",
+          context.session.snapshot().generation, video.pc, video.direction,
+          video.mid, video.ssrc, video.frames, video.packets,
+          video.total_encode_time_s, video.total_packet_send_delay_s,
+          video.total_decode_time_s, video.total_processing_delay_s,
+          video.jitter_buffer_delay_s, video.jitter_buffer_target_delay_s,
+          video.jitter_buffer_emitted_count, video.frames_dropped);
     }
     Json data = {
         {"generation", context.session.snapshot().generation},
@@ -927,7 +938,9 @@ struct MediaOrchestrator::Impl {
           return;
         }
         StartP2p(generation);
-        context.events.EmitNotification("room.mediaMode", data);
+        Json mode_data = data;
+        mode_data["mode"] = "p2p";
+        context.events.EmitNotification("room.mediaMode", mode_data);
         context.signaling.Send(
             signaling::Response(request_id, Json::object()));
         return;
@@ -1151,6 +1164,10 @@ struct MediaOrchestrator::Impl {
       LOG_INFO("audio connection pc={} state={}", pc, state);
       if (pc == "p2p" && !p2p_session.empty()) {
         if (state == "connected") {
+          if (context.session.media_mode() == SessionMediaMode::P2p) {
+            context.events.EmitNotification(
+                "room.mediaMode", Json{{"mode", "p2p"}});
+          }
           sfu_paused = true;
           if (media_session) {
             webrtc_media::MediaError error;
@@ -1364,6 +1381,10 @@ struct MediaOrchestrator::Impl {
 
   void PublishSfu(std::uint64_t generation, bool ice_restart = false) {
     if (!context.session.IsCurrent(generation)) return;
+    if (context.session.snapshot().force_p2p) {
+      EmitMediaError(1737, "强制 P2P 模式禁止 SFU 发布", {});
+      return;
+    }
     if (!media_session) {
       EmitMediaError(1730, "音频媒体未就绪", "SFU 发布被跳过");
       return;
@@ -1493,6 +1514,11 @@ struct MediaOrchestrator::Impl {
       return;
     }
     if (p2p_session.empty() || p2p_peer.empty()) {
+      if (context.session.snapshot().force_p2p) {
+        context.events.EmitNotification(
+            "p2p.state", Json{{"state", "waiting_peer"}});
+        return;
+      }
       LOG_WARN("p2p allocation missing, falling back to sfu");
       context.events.EmitNotification(
           "p2p.state",
@@ -1502,6 +1528,8 @@ struct MediaOrchestrator::Impl {
                                         SessionMediaMode::Sfu)) {
         return;
       }
+      context.events.EmitNotification(
+          "room.mediaMode", Json{{"mode", "sfu"}, {"reason", "missing_allocation"}});
       PublishSfu(generation);
       return;
     }

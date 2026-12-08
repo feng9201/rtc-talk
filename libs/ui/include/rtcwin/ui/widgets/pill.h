@@ -13,6 +13,7 @@ class Pill final : public QWidget {
                 QWidget* parent = nullptr);
 
   void setText(const QString& text);
+  QString text() const { return text_; }
   void SetTone(const QString& tone);
   QSize sizeHint() const override;
 

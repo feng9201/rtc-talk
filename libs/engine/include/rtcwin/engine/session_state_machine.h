@@ -29,12 +29,14 @@ struct EngineSessionSnapshot {
   SessionPhase phase = SessionPhase::Disconnected;
   SessionMediaMode media_mode = SessionMediaMode::Unknown;
   bool media_enabled = false;
+  bool force_p2p = false;
   std::uint64_t generation = 0;
 };
 
 class SessionStateMachine final {
  public:
-  std::uint64_t BeginConnect(std::uint64_t command_id = 0);
+  std::uint64_t BeginConnect(std::uint64_t command_id = 0,
+                            bool force_p2p = false);
   std::uint64_t TakeJoinCommand(std::uint64_t generation);
   bool IsCurrent(std::uint64_t generation) const;
   bool IsGeneration(std::uint64_t generation) const;

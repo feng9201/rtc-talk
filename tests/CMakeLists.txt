@@ -264,6 +264,22 @@ set_target_properties(rtcwin_signaling_smoke PROPERTIES
   MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
 )
 if(RTCWIN_BUILD_WEBRTC_MEDIA)
+  add_executable(rtcwin_media_mode_display_test media_mode_display_test.cpp)
+  target_link_libraries(rtcwin_media_mode_display_test PRIVATE
+    rtcwin_ui nlohmann_json::nlohmann_json asio::asio ws2_32 mswsock)
+  target_include_directories(rtcwin_media_mode_display_test PRIVATE
+    "${CMAKE_SOURCE_DIR}/libs/signaling/include" "${CMAKE_SOURCE_DIR}/third_party")
+  target_compile_definitions(rtcwin_media_mode_display_test PRIVATE
+    ASIO_STANDALONE _WEBSOCKETPP_CPP11_STL_ _WIN32_WINNT=0x0601
+    WIN32_LEAN_AND_MEAN NOMINMAX _WINSOCK_DEPRECATED_NO_WARNINGS)
+  target_compile_options(rtcwin_media_mode_display_test PRIVATE /utf-8 /EHsc /GR /W3)
+  set_target_properties(rtcwin_media_mode_display_test PROPERTIES
+    CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+  add_test(NAME rtcwin_media_mode_display_test COMMAND rtcwin_media_mode_display_test -platform offscreen)
+  set_tests_properties(rtcwin_media_mode_display_test PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM_PLUGIN_PATH=${rtcwin_qt_platform_plugins}"
+    TIMEOUT 25)
   add_executable(rtcwin_sfu_early_offer_test sfu_early_offer_test.cpp)
   target_link_libraries(rtcwin_sfu_early_offer_test PRIVATE
     rtcwin_engine rtcwin_client_api rtcwin_signaling rtcwin_webrtc_media ws2_32 mswsock)
@@ -291,6 +307,9 @@ if(RTCWIN_BUILD_WEBRTC_MEDIA)
   target_compile_options(rtcwin_capture_resolution_smoke PRIVATE /utf-8 /EHsc /GR /W3)
   set_target_properties(rtcwin_capture_resolution_smoke PROPERTIES CXX_STANDARD 20
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+  add_test(NAME rtcwin_codec_latency_test
+    COMMAND rtcwin_capture_resolution_smoke --latency-check)
+  set_tests_properties(rtcwin_codec_latency_test PROPERTIES TIMEOUT 20)
   add_executable(rtcwin_media_session_smoke media_session_smoke.cpp)
   target_link_libraries(rtcwin_media_session_smoke PRIVATE rtcwin_webrtc_media)
   target_compile_options(rtcwin_media_session_smoke PRIVATE

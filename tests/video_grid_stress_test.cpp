@@ -59,12 +59,13 @@ bool HasRenderedFrame(rtcwin::ui::VideoGrid& grid, const QString& stream_key) {
 }
 
 rtcwin::domain::VideoFrame MakeFrame(const std::string& uid,
-                                    std::uint8_t seed) {
+                                    std::uint8_t seed,
+                                    int width = 1280, int height = 720) {
   rtcwin::domain::VideoFrame frame;
   frame.uid = uid;
   frame.mid = uid;
-  frame.width = 1280;
-  frame.height = 720;
+  frame.width = width;
+  frame.height = height;
   frame.stride_y = frame.width;
   frame.stride_u = frame.width / 2;
   frame.stride_v = frame.width / 2;
@@ -83,6 +84,31 @@ rtcwin::domain::VideoFrame MakeFrame(const std::string& uid,
 
 int main(int argc, char** argv) {
   QApplication app(argc, argv);
+  const bool check_pixels =
+      app.arguments().contains(QStringLiteral("--render-check"));
+  {
+    rtcwin::muxplayer_adapter::MuxVideoSurface surface;
+    surface.resize(320, 240);
+    Expect(surface.SubmitFrame(MakeFrame("geometry", 1)), "first frame rejected");
+    auto* gl = surface.findChild<QOpenGLWidget*>();
+    Expect(gl && gl->size() == QSize(426, 240), "16:9 frame crop changed");
+    Expect(surface.SubmitFrame(MakeFrame("geometry", 2)), "same-size frame rejected");
+    Expect(gl && gl->size() == QSize(426, 240), "same-size frame changed geometry");
+    Expect(surface.SubmitFrame(MakeFrame("geometry", 3, 640, 480)),
+           "resolution change rejected");
+    Expect(gl && gl->size() == QSize(320, 240), "resolution change did not relayout");
+    if (check_pixels) {
+      surface.show();
+      QCoreApplication::processEvents();
+      surface.resize(640, 240);
+      QCoreApplication::processEvents();
+      Expect(gl && gl->size() == QSize(640, 480), "widget resize did not relayout");
+    }
+    surface.Clear();
+    Expect(surface.SubmitFrame(MakeFrame("geometry", 4)), "pooled surface reuse rejected");
+    Expect(gl && gl->size() == (check_pixels ? QSize(640, 360) : QSize(426, 240)),
+           "pooled surface retained old geometry");
+  }
   rtcwin::domain::SessionSnapshot state;
   state.connection = rtcwin::domain::ConnectionPhase::Ready;
   state.join = rtcwin::domain::JoinPhase::Joined;
@@ -213,8 +239,6 @@ int main(int argc, char** argv) {
   grid.SetState(shared_state);
   shared_state.peers.front().screen_on = false;
   grid.SetState(shared_state);
-  const bool check_pixels =
-      app.arguments().contains(QStringLiteral("--render-check"));
   if (check_pixels) {
     grid.show();
     QCoreApplication::processEvents();

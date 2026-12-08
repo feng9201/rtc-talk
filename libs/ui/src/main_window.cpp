@@ -311,7 +311,7 @@ void MainWindow::ConnectSignals() {
           this, [this](const QString& message, const QString& detail) {
             const QString error_text = detail.isEmpty() ? message
                 : QStringLiteral("%1：%2").arg(message, detail);
-            if (join_attempt_active_) {
+            if (join_attempt_active_ || stack_->currentWidget() == prejoin_page_) {
               join_attempt_active_ = false;
               // Validation errors arrive synchronously, without BusyChanged.
               prejoin_page_->SetBusy(false);

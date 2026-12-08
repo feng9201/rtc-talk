@@ -14,9 +14,16 @@
 #include <QResizeEvent>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 
 namespace rtcwin::muxplayer_adapter {
+namespace {
+std::int64_t NowUs() {
+  return std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+}  // namespace
 
 MuxVideoSurface::MuxVideoSurface(QWidget* parent) : QWidget(parent) {
   setAttribute(Qt::WA_OpaquePaintEvent, true);
@@ -43,6 +50,7 @@ bool MuxVideoSurface::Open() {
 }
 
 bool MuxVideoSurface::SubmitFrame(const domain::VideoFrame& frame) {
+  const auto started_us = NowUs();
   if (!opened_ && !Open()) return false;
   if (frame.width <= 0 || frame.height <= 0 || frame.stride_y <= 0 ||
       frame.stride_u <= 0 || frame.stride_v <= 0 ||
@@ -56,8 +64,8 @@ bool MuxVideoSurface::SubmitFrame(const domain::VideoFrame& frame) {
 
   const auto mid = QString::fromStdString(frame.mid);
   const bool first_frame = !has_frame_ || property("frameMid").toString() != mid;
-  frame_width_ = frame.width;
-  frame_height_ = frame.height;
+  const bool size_changed =
+      frame_width_ != frame.width || frame_height_ != frame.height;
   setProperty("frameUid", QString::fromStdString(frame.uid));
   setProperty("frameMid", mid);
   setProperty("frameSource",
@@ -92,8 +100,26 @@ bool MuxVideoSurface::SubmitFrame(const domain::VideoFrame& frame) {
   pump_->consume(av_frame);
   av_frame_free(&av_frame);
   has_frame_ = true;
-  LayoutSurface();
+  frame_width_ = frame.width;
+  frame_height_ = frame.height;
+  if (size_changed) LayoutSurface();
   if (gl_widget_ != nullptr) gl_widget_->show();
+  const auto finished_us = NowUs();
+  if (finished_us - last_timing_log_us_ >= 5000000) {
+    const auto callback_to_submit_ms = frame.client_received_us > 0 &&
+                                              frame.client_received_us <= started_us
+                                          ? (started_us - frame.client_received_us) / 1000.0
+                                          : -1;
+    const auto message =
+        QStringLiteral("video ui timing uid=%1 source=%2 mid=%3 callback_to_submit_ms=%4 submit_work_ms=%5 visible=%6")
+            .arg(property("frameUid").toString(), property("frameSource").toString(), mid)
+            .arg(callback_to_submit_ms, 0, 'f', 3)
+            .arg((finished_us - started_us) / 1000.0, 0, 'f', 3)
+            .arg(isVisible()).toUtf8();
+    rtcwin_log_write(RTCWIN_LOG_INFO, __FILE__, __LINE__, __func__,
+                     message.constData());
+    last_timing_log_us_ = finished_us;
+  }
   if (first_frame) {
     const auto message =
         QStringLiteral("video surface frame uid=%1 source=%2 mid=%3 size=%4x%5 visible=%6 gl_valid=%7")
