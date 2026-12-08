@@ -3,6 +3,12 @@ set -euo pipefail
 : "${VCPKG_ROOT:?Set VCPKG_ROOT}"
 rtc_client_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 rtc_platform="${1:-host}"
+rtc_verify_only=false
+case "${2:-}" in
+  '') ;;
+  --verify-only) rtc_verify_only=true ;;
+  *) echo 'Expected optional --verify-only' >&2; exit 2 ;;
+esac
 : "${LOGCPP_SOURCE_DIR:?Set LOGCPP_SOURCE_DIR to the approved private checkout OUTSIDE this repository}"
 rtc_log_source="$LOGCPP_SOURCE_DIR"
 rtc_log_revision=d8062b7a74c86028a3a927e76e590f986ce7267b
@@ -33,4 +39,8 @@ cmake -S "$rtc_client_dir/adapters/log-cpp" -B "$rtc_build" \
   -DVCPKG_INSTALLED_DIR="$rtc_build/vcpkg_installed" -DVCPKG_OVERLAY_TRIPLETS="$rtc_client_dir/cmake/triplets" \
   -DLOGCPP_SOURCE_DIR="$rtc_log_source" -DRTC_LOG_SOURCE_REVISION="$rtc_log_revision" "${rtc_chainload[@]}"
 cmake --build "$rtc_build" --parallel 2
-cmake --install "$rtc_build" --component rtc_log_sdk --prefix "$rtc_client_dir/third_party/log-cpp"
+if [[ "$rtc_verify_only" == true ]]; then
+  echo "Verified log SDK build only: $rtc_build (packaged SDK unchanged)"
+else
+  cmake --install "$rtc_build" --component rtc_log_sdk --prefix "$rtc_client_dir/third_party/log-cpp"
+fi

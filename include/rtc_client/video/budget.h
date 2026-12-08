@@ -1,4 +1,11 @@
-#pragma once
+// Copyright (c) 2026 rtc-rk-win contributors.
+/**
+ * @file budget.h
+ * @brief Video resource limits and shared admission reservations.
+ */
+
+#ifndef RTC_RK_CLIENT_VIDEO_BUDGET_H_
+#define RTC_RK_CLIENT_VIDEO_BUDGET_H_
 
 #include <cstddef>
 #include <cstdint>
@@ -22,17 +29,23 @@ struct VideoUsage {
   std::uint64_t pixels_per_second{}, bytes{};
 };
 
+/** Thread-safe admission controller; reservations retain accounting state. */
 class VideoBudget final {
   struct State;
+
  public:
   class Reservation final {
    public:
     ~Reservation();
     Reservation(const Reservation&) = delete;
     Reservation& operator=(const Reservation&) = delete;
+    Reservation(Reservation&&) = delete;
+    Reservation& operator=(Reservation&&) = delete;
+
    private:
     friend class VideoBudget;
-    Reservation(std::shared_ptr<State>, std::string, std::uint64_t, std::uint64_t);
+    Reservation(std::shared_ptr<State>, std::string, std::uint64_t,
+                std::uint64_t);
     std::shared_ptr<State> state_;
     std::string key_;
     std::uint64_t pixels_, bytes_;
@@ -40,9 +53,13 @@ class VideoBudget final {
   };
 
   explicit VideoBudget(VideoLimits limits = {});
+  VideoBudget(const VideoBudget&) = delete;
+  VideoBudget& operator=(const VideoBudget&) = delete;
+  VideoBudget(VideoBudget&&) = delete;
+  VideoBudget& operator=(VideoBudget&&) = delete;
   // The lease (and its budget) outlives the admission controller if necessary.
   // A resolution change must reserve a new pool before releasing the old one.
-  std::shared_ptr<const Reservation> admit(std::string key, VideoDemand demand);
+  std::shared_ptr<const Reservation> Admit(std::string key, VideoDemand demand);
   VideoUsage usage() const;
 
  private:
@@ -50,3 +67,5 @@ class VideoBudget final {
 };
 
 }  // namespace rtc_client
+
+#endif  // RTC_RK_CLIENT_VIDEO_BUDGET_H_

@@ -1,16 +1,29 @@
-#include "test.h"
+// Copyright (c) 2026 rtc-rk-win contributors.
+/**
+ * @file concurrency_test.cpp
+ * @brief Regression tests for concurrency behavior.
+ */
+
+#include <atomic>
+#include <exception>
+#include <memory>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
 #include "rtc_client/domain/microphone_gate.h"
 #include "rtc_client/video/budget.h"
 #include "rtc_client/video/latest_frame.h"
+#include "test.h"
 
-#include <atomic>
-#include <thread>
-#include <vector>
-
-using namespace rtc_client;
+using rtc_client::LatestFrameMailbox;
+using rtc_client::MicrophoneGate;
+using rtc_client::VideoBudget;
+using rtc_client::VideoLimits;
 
 int main() {
-  return test_main([] {
+  return TestMain([] {
     LatestFrameMailbox<int> mailbox(1);
     std::atomic<int> destroyed{0};
     std::atomic<bool> running{true};
@@ -20,21 +33,25 @@ int main() {
           ++destroyed;
           delete value;
         });
-        (void)mailbox.offer(1, std::move(p));
+        (void)mailbox.Offer(1, std::move(p));
       }
       running = false;
     });
     std::thread consumer([&] {
-      while (running.load()) (void)mailbox.take();
+      while (running.load()) {
+        (void)mailbox.Take();
+      }
     });
     std::thread closer([&] {
-      for (int n = 0; n < 200; ++n) std::this_thread::yield();
-      mailbox.close();
+      for (int n = 0; n < 200; ++n) {
+        std::this_thread::yield();
+      }
+      mailbox.Close();
     });
     producer.join();
     consumer.join();
     closer.join();
-    mailbox.close();
+    mailbox.Close();
     CHECK(destroyed == 20000);
 
     MicrophoneGate gate;
@@ -42,17 +59,21 @@ int main() {
     for (int t = 0; t < 4; ++t) {
       threads.emplace_back([&] {
         for (int n = 0; n < 20000; ++n) {
-          const auto ticket = gate.begin_open_request();
-          (void)gate.open_if_current(ticket);
-          gate.close();
+          const auto ticket = gate.BeginOpenRequest();
+          (void)gate.OpenIfCurrent(ticket);
+          gate.Close();
           // This thread has invalidated its own ticket, regardless of peers.
-          if (gate.open_if_current(ticket)) std::terminate();
+          if (gate.OpenIfCurrent(ticket)) {
+            std::terminate();
+          }
           (void)gate.is_open();
         }
       });
     }
-    for (auto& thread : threads) thread.join();
-    gate.close();
+    for (auto& thread : threads) {
+      thread.join();
+    }
+    gate.Close();
     CHECK(!gate.is_open());
 
     VideoLimits limits;
@@ -66,15 +87,23 @@ int main() {
     for (int t = 0; t < 8; ++t) {
       threads.emplace_back([&, t] {
         for (int n = 0; n < 2000; ++n) {
-          auto lease = budget.admit(std::to_string(t), {1920, 1080, 30, 32 * 1024 * 1024});
-          if (lease) ++admitted;
+          auto lease = budget.Admit(std::to_string(t),
+                                    {1920, 1080, 30, 32 * 1024 * 1024});
+          if (lease) {
+            ++admitted;
+          }
           const auto usage = budget.usage();
-          if (usage.streams > 4 || usage.pixels_per_second > limits.pixels_per_second ||
-              usage.bytes > limits.bytes) exceeded = true;
+          if (usage.streams > 4 ||
+              usage.pixels_per_second > limits.pixels_per_second ||
+              usage.bytes > limits.bytes) {
+            exceeded = true;
+          }
         }
       });
     }
-    for (auto& thread : threads) thread.join();
+    for (auto& thread : threads) {
+      thread.join();
+    }
     CHECK(admitted > 0);
     CHECK(!exceeded);
     CHECK(budget.usage().streams == 0);

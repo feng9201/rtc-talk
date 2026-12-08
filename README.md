@@ -6,7 +6,7 @@ RK 接收远端音视频，不采集摄像头、不发送视频。音频上行�
 
 ## 代码、实现与验收状态
 
-本次整理前已提交基线为 `f30d685`。当前工作树有大量正式 GUI、Engine、媒体和测试实现尚未提交；**本次提交仅包含共享文档接入及 README，不等于完整应用源码发布**。以下能力来自当前工作树与历史验收记录，仅检出已提交基线不能保证复现全部能力。
+早期已提交基线为 `f30d685`；2026-12-08按用户要求将此前保留在工作树的正式 GUI、Engine、媒体、测试和设计资料统一纳入源码提交。以下能力按已有验证记录说明，源码已提交不等于全部生产准入通过。
 
 - 正式 Qt GUI、虚拟键盘，开发 `/dev/token` 与手动 Token 入口；默认验证 TLS，开发明文连接需显式授权。
 - 产品媒体模式仅 **Auto／仅 SFU**；Auto 内部支持两人 P2P、第三人加入切 SFU，已有真实验收。
@@ -61,7 +61,7 @@ git commit -m "docs: update shared documentation revision"
 调用链：**UI／CLI → FrontendSession／应用接口 → 版本化 C API → Engine → ports／adapters**。入口只做参数与装配；媒体协调、生命周期及恢复不堆在 main 或 GUI。
 
 ```text
-apps/               正式 CLI／Qt 应用入口（含未提交工作树实现）
+apps/               正式 CLI／Qt 应用入口
 include/rtc_client/  公共类型、C ABI 与模块接口
 libs/               应用、Engine、信令、媒体、视频及 UI 实现
 adapters/log-cpp/   受控日志 SDK 适配
@@ -100,7 +100,7 @@ bash scripts/check-net.sh host-net
 cmake --build build/rk3576-net --target rtc-talk-ui -j2
 ```
 
-该命令不负责初始化 SDK、vcpkg 或 GUI 构建选项。代码完整提交、干净机复现与正式安装包仍须独立验证；组件测试、RTP 计数及 Qt-ready 不替代实际音视频和业务验收。自有 C++ 遵守项目 `cpp-style-guide.md`。
+该命令不负责初始化 SDK、vcpkg 或 GUI 构建选项。干净机复现与正式安装包仍须独立验证；组件测试、RTP 计数及 Qt-ready 不替代实际音视频和业务验收。自有 C++ 遵守项目 `cpp-style-guide.md`。
 
 ## 真板与后续工作
 

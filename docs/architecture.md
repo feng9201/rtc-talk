@@ -1,6 +1,13 @@
 # RK 客户端架构基线 v2
 
-状态：重建后的设计约束。实际落地以 [状态](status.md) 为准，不能把下述目标类当成已有实现。
+状态更新：2026-11-11。现有SFU/GUI链路已落地，未来职责不因出现在架构图中就视为完成。
+已实现会话控制、WS/RPC、配置、C ABI、前端宿主、Qt页面和独立媒体DSO；
+真实1080p H.264经M146→MPP→Wayland→Qt呈现，用户已确认共享音视频、成员区和最新布局。
+当前接收器仍仅支持SFU，没有P2P协商或模式切换。
+
+后续设计与顺序以[开发计划v2](../plan/development-plan.md)为准：先明确三模式语义，
+设计共享MediaHost、单一输出、路由/代际与切换资源所有权，再实现P2P及P2P→SFU。
+本图保持分层边界，具体新增类/接口在对应ADR中冻结。
 
 ## 边界和分层
 
@@ -67,3 +74,41 @@ TokenProvider/SettingsStore 注入，凭证不入参数、配置明文、日志�
 公开快照应足以重建 UI；运行状态、协商状态、收包、设备运行、解码/出声是不同事实。
 构建制品记录工具链、SDK版本、依赖、许可和校验值。组件通过不等于 GA；发布需干净机部署、
 升级/回滚、正式鉴权/TURN/TLS、故障和长稳验收。
+
+
+## 视频场景与呈现桥接增量
+
+RoomVideoBridge 只读取权威轨道快照、成员 tile 几何并调用 FrontendSession。
+输入经 FrontendSession → SessionRuntime → 两个新增 C ABI → Engine 最新场景邮箱 →
+TalkSessionPort → ReceiveWorker → AudioReceiver::SetVideoScene；呈现回执反向通过
+缓存快照投影。SetVideoScene 与 cheap video_status 不触发音频设备查询/GetStats。
+变更场景和正常退出先恢复 Qt 占位；队列受理、媒体应用、合成器提交是三个独立状态。
+SDK factory/track sink 注册尚待接入，当前后端明确不支持场景控制，不伪造视频 enabled。
+
+## 共享宿主当前实现（2026-11-11）
+
+SDK资源已从WebRtcReceiver拆入私有WebRtcMediaHost：一个ADM、一套SDK线程和工厂、共享视频预算与渲染器。
+SFU路径通过宿主初始化、控制主音量和回收；两路径门控先关闭全部路径再放行一条，支持为后续P2P预热保留静音路径。
+当前应用仍只有一条SFU装配链；不能通过复制接收器创建第二套设备。共享应用上下文、P2P适配、scene接管和有界异常关闭尚待完成。
+详见[ADR015](adr/015-media-modes-and-shared-host.md)与[板端资源验证](verification/shared-media-host.md)。
+
+共享装配已由MediaContext落地：初始SFU及备用SFU来自捕获同一宿主的路径工厂；SDK显示权和渲染版本统一管理。
+内部任务回执给出实际active_path，失败交接保持静音并先排空残留。服务端模式事务、P2P及Qt跨路径接管尚未完成。
+[ADR016](adr/016-media-context-and-scene-ownership.md)为当前上下文与所有权合同。
+
+R2的P2P路径复用同一SDK宿主，Offer/Answer/ICE通过ReceiveWorker执行，SDK回调只入有界值队列；P2pSession按generation/serial/session/peer隔离事件。
+当前尚未装配房间p2p.*信令，所以能力和公开P2P配置保持关闭。详见[ADR017](adr/017-p2p-negotiation.md)与[实测证据](verification/p2p-backend.md)。
+
+2026-11-12新增独立Engine层P2pCoordinator，将房间assignment/p2p通知转为有界媒体任务并核对回执；公开P2P门禁继续关闭。
+内部strict流程已通过回环。首次协商后启用媒体的路由更新仍须在正式GUI开放前补齐，参见[ADR018](adr/018-p2p-room-coordination.md)。
+
+
+2026-11-17 auto：libs/engine/auto_coordinator.{h,cpp}负责服务端驱动的有界切换、延迟SFU应答、失败回滚；p2p_coordinator支持外部提交选路。MediaContext/ReceiveWorker提供指定路径快照和暂停解码任务。保留同一SFU PC/DTLS，唯一Host/工厂/ADM不变；video_decode_gate按远端SSRC路由活动解码并排空旧上下文，备用路径不重复占用MPP池。API/UI只消费实际模式和事务快照，不处理SDP。现有服务器源码未改，不调用新增服务器接口。详见ADR019及auto验证记录。
+
+## 会话恢复所有权（ADR020）
+
+FrontendSession拥有一次用户工作流和有限恢复预算；SessionRuntime拥有单次认证连接、命令结果及关闭，旧实例析构屏障先于下一实例创建。RecoveryPolicy仅处理错误分类、退避/稳定期预算，不调用网络或SDK。GUI订阅FrontendSnapshot并提交带前端代际的scene/增益，不能驱动协议重放；权威成员与实际媒体模式从新会话重建，设备/canvas/模式偏好及最后实际增益来自冻结配置。公开C ABI保持单会话合同。
+
+## 来源身份与渲染身份（ADR021）
+
+逻辑来源键为UID+source，传输绑定为MID+producer_id+UID，成员行键仍为UID。两路选择策略在SDK独立接收合同中，SDK适配只筛合法codec/方向并执行绑定；GUI为同成员camera和screen创建独立窗口，Render view ID不等于route下标。此三层身份分别处理，避免暂停、替换producer、route排序变化时串画面。既有MPP/DMA预算不变，新sink可使用公开VideoTrackSource接口请求一次关键帧，不把GUI几何刷新当成视频源重启。

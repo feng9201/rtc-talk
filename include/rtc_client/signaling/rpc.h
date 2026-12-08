@@ -1,9 +1,20 @@
-#pragma once
-#include "rtc_client/protocol/message.h"
+// Copyright (c) 2026 rtc-rk-win contributors.
+/**
+ * @file rpc.h
+ * @brief Control-executor RPC requests, duplicate suppression and deadlines.
+ */
+
+#ifndef RTC_RK_CLIENT_SIGNALING_RPC_H_
+#define RTC_RK_CLIENT_SIGNALING_RPC_H_
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <map>
+#include <string>
+
+#include "rtc_client/protocol/message.h"
 
 namespace rtc_client {
 struct RpcResult {
@@ -27,23 +38,35 @@ class RpcPeer final {
   using RequestHandler = std::function<void(const ServerRequest&)>;
   using NotificationHandler = std::function<void(const protocol::Message&)>;
   explicit RpcPeer(Send send, std::size_t capacity = 64);
-  void set_handlers(RequestHandler, NotificationHandler);
-  std::string begin(std::string method, const protocol::Json&, Done, Time now,
-                    std::chrono::milliseconds timeout = std::chrono::seconds(10));
-  void receive(const protocol::Message&, Time now);
-  bool respond(const ServerRequest&, const RpcResult&, Time now);
-  void tick(Time now);
-  void reset(std::uint64_t generation);
-  void close();
+  RpcPeer(const RpcPeer&) = delete;
+  RpcPeer& operator=(const RpcPeer&) = delete;
+  RpcPeer(RpcPeer&&) = delete;
+  RpcPeer& operator=(RpcPeer&&) = delete;
+  void SetHandlers(RequestHandler, NotificationHandler);
+  std::string Begin(
+      std::string method, const protocol::Json&, Done, Time now,
+      std::chrono::milliseconds timeout = std::chrono::seconds(10));
+  void Receive(const protocol::Message&, Time now);
+  bool Respond(const ServerRequest&, const RpcResult&, Time now);
+  void Tick(Time now);
+  void Reset(std::uint64_t generation);
+  void Close();
   std::size_t pending() const noexcept { return outgoing_.size(); }
 
  private:
-  struct Outgoing { std::string method; Time started, deadline; Done done; };
-  struct Incoming { ServerRequest request; Time deadline; };
-  bool send(const std::string&) noexcept;
-  void invoke(Done, RpcResult) noexcept;
-  void cancel_outgoing(int code);
-  void remember(std::string id, std::string response);
+  struct Outgoing {
+    std::string method;
+    Time started, deadline;
+    Done done;
+  };
+  struct Incoming {
+    ServerRequest request;
+    Time deadline;
+  };
+  bool SendWire(const std::string&) noexcept;
+  void Invoke(Done, RpcResult) noexcept;
+  void CancelOutgoing(int code);
+  void Remember(std::string id, std::string response);
   Send send_;
   const std::size_t capacity_;
   std::uint64_t generation_{1}, sequence_{}, serial_{}, transition_{};
@@ -56,3 +79,5 @@ class RpcPeer final {
   NotificationHandler notification_handler_;
 };
 }  // namespace rtc_client
+
+#endif  // RTC_RK_CLIENT_SIGNALING_RPC_H_

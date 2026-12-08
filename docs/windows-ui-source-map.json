@@ -1,0 +1,57 @@
+[
+  {
+    "source": "/home/huaxiaofeng/project/rtc-talk/rtc-win/rtc-talk/libs/ui/include/rtcwin/ui/theme/theme.h",
+    "target": "libs/ui/desktop/theme.h",
+    "sha256": "4f31661c05aa12e06c3260176dd20f2b7dcde130f70f0c51892d3c465b81579d"
+  },
+  {
+    "source": "/home/huaxiaofeng/project/rtc-talk/rtc-win/rtc-talk/libs/ui/src/theme/theme.cpp",
+    "target": "libs/ui/desktop/theme.cpp",
+    "sha256": "8267a3a466a104e610bcd681037d5a43ae12d575e450047646f6a2f4719c31a2"
+  },
+  {
+    "source": "/home/huaxiaofeng/project/rtc-talk/rtc-win/rtc-talk/libs/ui/include/rtcwin/ui/widgets/pill.h",
+    "target": "libs/ui/desktop/pill.h",
+    "sha256": "1931a03d666bd86b5ee4cd8b872a9dcada4b4209655b9bcf28f16eb0a349d043"
+  },
+  {
+    "source": "/home/huaxiaofeng/project/rtc-talk/rtc-win/rtc-talk/libs/ui/src/widgets/pill.cpp",
+    "target": "libs/ui/desktop/pill.cpp",
+    "sha256": "fba4be510a010482134ac094c2fbd0a47eaa8c94b25bf536b5f6754cc4fed830"
+  },
+  {
+    "source": "/home/huaxiaofeng/project/rtc-talk/rtc-win/rtc-talk/libs/ui/include/rtcwin/ui/widgets/icon_button.h",
+    "target": "libs/ui/desktop/icon_button.h",
+    "sha256": "723eacd1dcac71c867511e1cade3a78c5287763ce789d14b10a6d77c75c255e0"
+  },
+  {
+    "source": "/home/huaxiaofeng/project/rtc-talk/rtc-win/rtc-talk/libs/ui/src/widgets/icon_button.cpp",
+    "target": "libs/ui/desktop/icon_button.cpp",
+    "sha256": "ecbde512c3089677c0a85ec6fa6eca5b16654fd592caa28e768fe8dab94a12b9"
+  },
+  {
+    "source": "/home/huaxiaofeng/project/rtc-talk/rtc-win/rtc-talk/libs/ui/include/rtcwin/ui/widgets/control_button.h",
+    "target": "libs/ui/desktop/control_button.h",
+    "sha256": "ef7176c741a30cfacfe26a36e1a5bf336561ac2cf32f9cb2ab1085059b9e3bbe"
+  },
+  {
+    "source": "/home/huaxiaofeng/project/rtc-talk/rtc-win/rtc-talk/libs/ui/src/widgets/control_button.cpp",
+    "target": "libs/ui/desktop/control_button.cpp",
+    "sha256": "b9c5e538bcdf8002719ca60c854652ee18be7b87e2d5c63ad59d4d947a59fca1"
+  },
+  {
+    "source": "/home/huaxiaofeng/project/rtc-talk/rtc-win/rtc-talk/libs/ui/include/rtcwin/ui/widgets/segmented_control.h",
+    "target": "libs/ui/desktop/segmented_control.h",
+    "sha256": "abe025bf95f161f0be2a1e93b43ebc6d2b6c20149b0e68b7754829213aaa8785"
+  },
+  {
+    "source": "/home/huaxiaofeng/project/rtc-talk/rtc-win/rtc-talk/libs/ui/src/widgets/segmented_control.cpp",
+    "target": "libs/ui/desktop/segmented_control.cpp",
+    "sha256": "81ea96c92efc72f638a9bcb88fbcbc1084a2088c5b18c8ade02b6753e0091f2d"
+  },
+  {
+    "source": "/home/huaxiaofeng/project/rtc-talk/rtc-win/rtc-talk/libs/ui/src/widgets/member_row.cpp",
+    "target": "libs/ui/member_row.cpp",
+    "sha256": "ad34fe6bdacd5afd9b0d5938f7345c28e58a850fb1afa311ea437d72ceeaf462"
+  }
+]

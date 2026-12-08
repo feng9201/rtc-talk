@@ -1,16 +1,34 @@
-#pragma once
+// Copyright (c) 2026 rtc-rk-win contributors.
+/**
+ * @file test.h
+ * @brief Release-enabled test checks and dependency-exception reporting.
+ */
 
+#ifndef RTC_RK_CLIENT_TESTS_UNIT_TEST_H_
+#define RTC_RK_CLIENT_TESTS_UNIT_TEST_H_
+
+#include <cstdlib>
 #include <exception>
 #include <iostream>
-#include <stdexcept>
 #include <string>
 
 // Unlike assert(), these checks also run in Release/NDEBUG builds.
-#define CHECK(condition) do { if (!(condition)) throw std::runtime_error( \
-  std::string(__FILE__) + ":" + std::to_string(__LINE__) + ": " #condition); } while (false)
+/** Abort the test process on failure, including in Release/NDEBUG builds. */
+[[noreturn]] inline void FailCheck(const char* file, int line,
+                                   const char* condition) {
+  std::cerr << "FAIL: " << file << ':' << line << ": " << condition << '\n';
+  std::abort();
+}
+
+#define CHECK(condition)                         \
+  do {                                           \
+    if (!(condition)) {                          \
+      FailCheck(__FILE__, __LINE__, #condition); \
+    }                                            \
+  } while (false)
 
 template <typename F>
-int test_main(F run) {
+int TestMain(F run) {
   try {
     run();
     std::cout << "PASS\n";
@@ -23,3 +41,5 @@ int test_main(F run) {
     return 1;
   }
 }
+
+#endif  // RTC_RK_CLIENT_TESTS_UNIT_TEST_H_

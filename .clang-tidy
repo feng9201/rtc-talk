@@ -1,0 +1,23 @@
+Checks: '-*,readability-braces-around-statements,readability-identifier-naming'
+HeaderFilterRegex: '(include/rtc_client/|tests/|libs/|apps/)'
+CheckOptions:
+  - key: readability-braces-around-statements.ShortStatementLines
+    value: '0'
+  - key: readability-identifier-naming.FunctionCase
+    value: CamelCase
+  - key: readability-identifier-naming.FunctionIgnoredRegexp
+    value: '^(main|rtc_log_.*)$'
+  - key: readability-identifier-naming.MethodCase
+    value: CamelCase
+  - key: readability-identifier-naming.MethodIgnoredRegexp
+    value: '^(set_.*|is_.*|has_.*|should_.*|state|stamp|size|generation|usage|description|healthy|pending|ok|devices|stats|lock|unlock)$'
+  - key: readability-identifier-naming.EnumConstantCase
+    value: CamelCase
+  - key: readability-identifier-naming.EnumConstantPrefix
+    value: k
+  - key: readability-identifier-naming.EnumConstantIgnoredRegexp
+    value: '^RTC_.*$'
+  - key: readability-identifier-naming.PrivateMemberCase
+    value: lower_case
+  - key: readability-identifier-naming.PrivateMemberSuffix
+    value: '_'

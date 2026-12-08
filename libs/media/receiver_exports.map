@@ -1,0 +1,6 @@
+RTC_AUDIO_RECEIVE_1 {
+  global:
+    *MakeWebRtcReceiver*;
+    *ListWebRtcOutputDevices*;
+  local: *;
+};

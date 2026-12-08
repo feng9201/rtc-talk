@@ -1,4 +1,11 @@
-#pragma once
+// Copyright (c) 2026 rtc-rk-win contributors.
+/**
+ * @file operations.h
+ * @brief Bounded pending operations and deadline-based recovery backoff.
+ */
+
+#ifndef RTC_RK_CLIENT_DOMAIN_OPERATIONS_H_
+#define RTC_RK_CLIENT_DOMAIN_OPERATIONS_H_
 
 #include <chrono>
 #include <cstddef>
@@ -10,11 +17,17 @@
 
 namespace rtc_client {
 
-enum class OperationCode { ok, rejected, timeout, cancelled, transport_failed };
+enum class OperationCode {
+  kOk,
+  kRejected,
+  kTimeout,
+  kCancelled,
+  kTransportFailed
+};
 struct OperationResult {
   std::uint64_t id{}, generation{};
   std::string method;
-  OperationCode code{OperationCode::cancelled};
+  OperationCode code{OperationCode::kCancelled};
 };
 
 // Single control-executor confinement. Results are values, not callbacks:
@@ -26,14 +39,21 @@ class Operations final {
   using Time = Clock::time_point;
   explicit Operations(std::size_t capacity, std::uint64_t generation = 1)
       : capacity_(capacity), generation_(generation) {}
+  Operations(const Operations&) = delete;
+  Operations& operator=(const Operations&) = delete;
+  Operations(Operations&&) = delete;
+  Operations& operator=(Operations&&) = delete;
 
-  std::optional<std::uint64_t> begin(std::string method, Time now, Time deadline);
-  std::optional<OperationResult> finish(std::uint64_t id, std::uint64_t generation,
-                                       Time now, OperationCode result);
-  std::vector<OperationResult> expire(Time now);
+  std::optional<std::uint64_t> Begin(std::string method, Time now,
+                                     Time deadline);
+  std::optional<OperationResult> Finish(std::uint64_t id,
+                                        std::uint64_t generation, Time now,
+                                        OperationCode result);
+  std::vector<OperationResult> Expire(Time now);
   // No results are discarded. Caller must deliver these terminal results.
-  std::vector<OperationResult> advance(std::uint64_t generation, OperationCode reason);
-  std::vector<OperationResult> shutdown();
+  std::vector<OperationResult> Advance(std::uint64_t generation,
+                                       OperationCode reason);
+  std::vector<OperationResult> Shutdown();
   std::size_t size() const noexcept { return pending_.size(); }
   std::uint64_t generation() const noexcept { return generation_; }
 
@@ -42,7 +62,7 @@ class Operations final {
     std::string method;
     Time deadline;
   };
-  std::vector<OperationResult> drain(OperationCode);
+  std::vector<OperationResult> Drain(OperationCode);
   const std::size_t capacity_;
   std::uint64_t generation_;
   std::uint64_t next_id_{1};
@@ -56,8 +76,9 @@ class RecoveryWindow final {
  public:
   using Time = Operations::Time;
   explicit RecoveryWindow(Time deadline) : deadline_(deadline) {}
-  std::optional<std::chrono::milliseconds> next_delay(Time now, std::uint32_t entropy) noexcept;
-  void cancel() noexcept { cancelled_ = true; }
+  std::optional<std::chrono::milliseconds> NextDelay(
+      Time now, std::uint32_t entropy) noexcept;
+  void Cancel() noexcept { cancelled_ = true; }
 
  private:
   const Time deadline_;
@@ -66,3 +87,5 @@ class RecoveryWindow final {
 };
 
 }  // namespace rtc_client
+
+#endif  // RTC_RK_CLIENT_DOMAIN_OPERATIONS_H_

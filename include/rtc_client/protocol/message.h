@@ -1,13 +1,22 @@
-#pragma once
-#include <nlohmann/json.hpp>
-#include <stdexcept>
+// Copyright (c) 2026 rtc-rk-win contributors.
+/**
+ * @file message.h
+ * @brief Bounded talk.v1 envelope values and non-throwing validation results.
+ */
+
+#ifndef RTC_RK_CLIENT_PROTOCOL_MESSAGE_H_
+#define RTC_RK_CLIENT_PROTOCOL_MESSAGE_H_
+#include <cstddef>
+#include <optional>
 #include <string>
 #include <string_view>
 
+#include <nlohmann/json.hpp>
+
 namespace rtc_client::protocol {
 using Json = nlohmann::json;
-inline constexpr std::size_t max_message_bytes = 256 * 1024;
-enum class Kind { request, response, notification };
+inline constexpr std::size_t kMaxMessageBytes = 256 * 1024;
+enum class Kind { kRequest, kResponse, kNotification };
 struct Message {
   Kind kind;
   std::string id, method;
@@ -15,14 +24,15 @@ struct Message {
   Json data = Json::object();
   int error_code{};
 };
-class InvalidMessage final : public std::runtime_error {
- public:
-  InvalidMessage() : std::runtime_error("Invalid talk.v1 envelope") {}
-};
-bool valid_method(std::string_view) noexcept;
-Message decode(std::string_view);
-std::string request(std::string id, std::string method, const Json& data);
-std::string success(std::string id, const Json& data);
-std::string failure(std::string id, int code);
-std::string notification(std::string method, const Json& data);
+bool ValidMethod(std::string_view) noexcept;
+/** Returns nullopt for invalid input, without exposing payloads in diagnostics.
+ */
+std::optional<Message> Decode(std::string_view);
+/** Encoders return an empty string on contract violations. */
+std::string Request(std::string id, std::string method, const Json& data);
+std::string Success(std::string id, const Json& data);
+std::string Failure(std::string id, int code);
+std::string Notification(std::string method, const Json& data);
 }  // namespace rtc_client::protocol
+
+#endif  // RTC_RK_CLIENT_PROTOCOL_MESSAGE_H_

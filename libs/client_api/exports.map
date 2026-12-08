@@ -1,0 +1,4 @@
+RTC_CLIENT_1 {
+  global: rtc_client_v1_*;
+  local: *;
+};

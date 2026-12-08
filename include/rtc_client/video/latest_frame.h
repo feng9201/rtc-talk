@@ -1,4 +1,11 @@
-#pragma once
+// Copyright (c) 2026 rtc-rk-win contributors.
+/**
+ * @file latest_frame.h
+ * @brief Bounded pending-frame mailbox and compositor-owned frame leases.
+ */
+
+#ifndef RTC_RK_CLIENT_VIDEO_LATEST_FRAME_H_
+#define RTC_RK_CLIENT_VIDEO_LATEST_FRAME_H_
 
 #include <cstddef>
 #include <cstdint>
@@ -9,7 +16,7 @@
 
 namespace rtc_client {
 
-enum class FrameOffer { accepted, replaced, stale, closed, invalid };
+enum class FrameOffer { kAccepted, kReplaced, kStale, kClosed, kInvalid };
 
 // Exactly one UNCOMMITTED frame. Destruction is always outside the mutex:
 // a pool return callback is permitted to call back into the mailbox.
@@ -17,24 +24,33 @@ template <typename T>
 class LatestFrameMailbox final {
  public:
   using Frame = std::shared_ptr<const T>;
-  explicit LatestFrameMailbox(std::uint64_t generation) : generation_(generation) {}
+  explicit LatestFrameMailbox(std::uint64_t generation)
+      : generation_(generation) {}
   LatestFrameMailbox(const LatestFrameMailbox&) = delete;
   LatestFrameMailbox& operator=(const LatestFrameMailbox&) = delete;
+  LatestFrameMailbox(LatestFrameMailbox&&) = delete;
+  LatestFrameMailbox& operator=(LatestFrameMailbox&&) = delete;
 
-  FrameOffer offer(std::uint64_t generation, Frame frame) {
-    if (!frame) return FrameOffer::invalid;
+  FrameOffer Offer(std::uint64_t generation, Frame frame) {
+    if (!frame) {
+      return FrameOffer::kInvalid;
+    }
     FrameOffer result;
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      if (closed_) return FrameOffer::closed;
-      if (generation != generation_) return FrameOffer::stale;
-      result = pending_ ? FrameOffer::replaced : FrameOffer::accepted;
+      if (closed_) {
+        return FrameOffer::kClosed;
+      }
+      if (generation != generation_) {
+        return FrameOffer::kStale;
+      }
+      result = pending_ ? FrameOffer::kReplaced : FrameOffer::kAccepted;
       pending_.swap(frame);
     }
     return result;
   }
 
-  Frame take() {
+  Frame Take() {
     Frame result;
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -43,18 +59,20 @@ class LatestFrameMailbox final {
     return result;
   }
 
-  bool advance(std::uint64_t generation) {
+  bool Advance(std::uint64_t generation) {
     Frame old;
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      if (closed_ || generation <= generation_) return false;
+      if (closed_ || generation <= generation_) {
+        return false;
+      }
       generation_ = generation;
       pending_.swap(old);
     }
     return true;
   }
 
-  void close() {
+  void Close() {
     Frame old;
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -72,36 +90,46 @@ class LatestFrameMailbox final {
 
 // Committed leases have a completely different lifecycle from pending frames.
 // There is deliberately NO timeout/evict-oldest operation. Compositor release
-// is the normal return point; disconnect_confirmed() may only be called after
+// is the normal return point; DisconnectConfirmed() may only be called after
 // destroying the connection so the compositor cannot read those buffers again.
 template <typename T>
 class InFlightFrames final {
  public:
   using Frame = std::shared_ptr<const T>;
   explicit InFlightFrames(std::size_t limit) : limit_(limit) {}
+  InFlightFrames(const InFlightFrames&) = delete;
+  InFlightFrames& operator=(const InFlightFrames&) = delete;
+  InFlightFrames(InFlightFrames&&) = delete;
+  InFlightFrames& operator=(InFlightFrames&&) = delete;
 
-  bool commit(std::uint64_t buffer_id, Frame frame) {
-    if (!frame || buffer_id == 0) return false;
+  bool Commit(std::uint64_t buffer_id, Frame frame) {
+    if (!frame || buffer_id == 0) {
+      return false;
+    }
     std::lock_guard<std::mutex> lock(mutex_);
-    if (disconnected_ || frames_.size() >= limit_) return false;
+    if (disconnected_ || frames_.size() >= limit_) {
+      return false;
+    }
     // Keep the parameter's reference until AFTER lock destruction. Even a
     // rejected duplicate emplace may construct/destroy an intermediate node.
     return frames_.emplace(buffer_id, frame).second;
   }
 
-  bool release(std::uint64_t buffer_id) {
+  bool Release(std::uint64_t buffer_id) {
     Frame old;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       auto it = frames_.find(buffer_id);
-      if (it == frames_.end()) return false;
+      if (it == frames_.end()) {
+        return false;
+      }
       old = std::move(it->second);
       frames_.erase(it);
     }
     return true;
   }
 
-  void disconnect_confirmed() {
+  void DisconnectConfirmed() {
     std::map<std::uint64_t, Frame> old;
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -123,3 +151,5 @@ class InFlightFrames final {
 };
 
 }  // namespace rtc_client
+
+#endif  // RTC_RK_CLIENT_VIDEO_LATEST_FRAME_H_

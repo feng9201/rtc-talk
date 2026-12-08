@@ -1,9 +1,17 @@
-#pragma once
-#include <asio/io_context.hpp>
+// Copyright (c) 2026 rtc-rk-win contributors.
+/**
+ * @file transport.h
+ * @brief Verified WS/WSS transport configuration and connection callbacks.
+ */
+
+#ifndef RTC_RK_CLIENT_SIGNALING_TRANSPORT_H_
+#define RTC_RK_CLIENT_SIGNALING_TRANSPORT_H_
 #include <chrono>
 #include <functional>
 #include <memory>
 #include <string>
+
+#include <asio/io_context.hpp>
 
 namespace rtc_client {
 struct TransportOptions {
@@ -12,9 +20,18 @@ struct TransportOptions {
   std::string ca_file;  // Empty => platform trust store. No verify-off option.
   std::chrono::milliseconds connect_timeout{8000};
 };
-enum class TransportError { closed, configuration, network, tls, protocol, timeout, unauthorized, forbidden };
+enum class TransportError {
+  kClosed,
+  kConfiguration,
+  kNetwork,
+  kTls,
+  kProtocol,
+  kTimeout,
+  kUnauthorized,
+  kForbidden
+};
 struct TransportClose {
-  TransportError error{TransportError::closed};
+  TransportError error{TransportError::kClosed};
   unsigned http_status{}, close_code{};
 };
 struct TransportCallbacks {
@@ -32,10 +49,12 @@ class WsTransport final {
   ~WsTransport();
   WsTransport(const WsTransport&) = delete;
   WsTransport& operator=(const WsTransport&) = delete;
-  static bool valid_options(const TransportOptions&) noexcept;
-  bool connect(TransportOptions, std::string bearer_token, TransportCallbacks);
-  bool send(const std::string&);
-  void close();
+  WsTransport(WsTransport&&) = delete;
+  WsTransport& operator=(WsTransport&&) = delete;
+  static bool ValidOptions(const TransportOptions&) noexcept;
+  bool Connect(TransportOptions, std::string bearer_token, TransportCallbacks);
+  bool Send(const std::string&);
+  void Close();
   bool is_open() const noexcept;
 
  private:
@@ -43,3 +62,5 @@ class WsTransport final {
   std::unique_ptr<Impl> impl_;
 };
 }  // namespace rtc_client
+
+#endif  // RTC_RK_CLIENT_SIGNALING_TRANSPORT_H_
