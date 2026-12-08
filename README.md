@@ -1,6 +1,6 @@
 # rtc-talk RK 客户端
 
-基于 **C++、libwebrtc M146、Qt Widgets、Rockchip MPP 与 Wayland** 的 RK3576 原生客户端。代码仓库为 `feng9201/rtc-talk`，当前客户端分支为 `rtc-rk-win`。
+基于 **C++、libwebrtc M146、Qt Widgets、Rockchip MPP 与 Wayland** 的 RK3576 原生客户端。代码仓库为 `feng9201/rtc-talk`，当前客户端分支为 `rtc-talk-rk`。
 
 RK 接收远端音视频，不采集摄像头、不发送视频。音频上行待有效麦克风确认；当前采集关闭，GUI 保留可见禁用入口。目标是完整生产应用，现阶段尚未通过全部生产准入。
 
@@ -36,7 +36,7 @@ RK 接收远端音视频，不采集摄像头、不发送视频。音频上行�
 首次检出：
 
 ```bash
-git clone --branch rtc-rk-win --recurse-submodules https://github.com/feng9201/rtc-talk.git
+git clone --branch rtc-talk-rk --recurse-submodules https://github.com/feng9201/rtc-talk.git
 cd rtc-talk
 ```
 
