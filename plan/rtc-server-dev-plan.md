@@ -1,3 +1,5 @@
+> 2026-12-08：共享文档入口已迁入[docs子模块](../docs/plan/server/README.md)。本文件保留迁移前内容供历史兼容，后续服务端文档在共享库对应server目录维护。检出后运行`git submodule update --init --recursive`。
+
 # RTC 对讲服务：开发环境与开发计划
 
 > 配套文档：[项目计划](./project-plan.md) · [信令协议](./talk-protocol.md) · [环境/账号/进度速查](./env-access.md) · [RK3576 libwebrtc 编译计划](./rk3576-libwebrtc-build-plan.md)

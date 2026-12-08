@@ -1,3 +1,5 @@
+> 2026-12-08：共享文档入口已迁入[docs子模块](../docs/plan/server/project-plan.md)。本文件保留迁移前内容供历史兼容，后续服务端文档在共享库对应server目录维护。检出后运行`git submodule update --init --recursive`。
+
 # WebRTC 对讲服务 项目计划
 
 > RK 端当前执行入口：[RK3576 客户端一期开发计划（2026-11-06，纯音频）](./rtc-rk-dev-plan.md)。原 RK C0～C7 文档保留为历史记录；本项目计划中的早期估算和环境描述不替代当前 RK 基线。

@@ -1,3 +1,5 @@
+> 2026-12-08：共享文档入口已迁入[docs子模块](../docs/wiki/server/wiki.md)。本文件保留迁移前内容供历史兼容，后续服务端文档在共享库对应server目录维护。检出后运行`git submodule update --init --recursive`。
+
 # RTC Talk 改动与排障记录
 
 > 本文件是仓库唯一 wiki（原根目录 `wiki.md` 已于 2026-10-26 合并删除），客户端与服务端记录都同步到这里。

@@ -1,3 +1,5 @@
+> 2026-12-08：共享文档入口已迁入[docs子模块](../docs/plan/server/talk-protocol.md)。本文件保留迁移前内容供历史兼容，后续服务端文档在共享库对应server目录维护。检出后运行`git submodule update --init --recursive`。
+
 # WebRTC 对讲服务 信令协议规范 v1（草案）
 
 > 适用范围：自研信令服务（talk-server）与各端客户端（Windows / macOS / Linux arm64(RK3568/RK3576)，后续 Web）。
