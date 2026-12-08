@@ -67,7 +67,7 @@ if(RTCWIN_BUILD_MUXPLAYER)
         CACHE PATH "FFmpeg runtime DLL directory")
   endif()
 
-  add_subdirectory(third_party/muxplayer)
+  add_subdirectory(third_party/muxplayer_sdk)
   add_subdirectory(libs/muxplayer_adapter)
 endif()
 

@@ -76,10 +76,9 @@ device_tool commit: 4c3da7bf8ec92c0826e143918403cba5d61ab1db
 新工程采用：
 
 ```text
-third_party/muxplayer/source/     固定源码快照
-third_party/muxplayer/patches/    rtc-talk-win 专用补丁
-third_party/muxplayer/VERSION.md  来源 commit、文件清单、SHA256
-third_party/muxplayer/PATCHES.md  每个补丁的目的和验收
+third_party/muxplayer_sdk/        Git 跟踪的 DLL、导入库、公共头文件
+third_party/muxplayer/            本地源码与补丁，Git 忽略，正常构建不依赖
+cmake/muxplayer/                  维护者从本地源码更新 SDK 的构建入口
 ```
 
 不直接链接 `D:\work\device_tool` 当前工作树，避免参考工程状态变化污染构建。

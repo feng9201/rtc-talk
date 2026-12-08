@@ -172,7 +172,7 @@ Windows x64 生产级 RTC 桌面客户端，面向实时对讲、多人音视频
 | `libs/muxplayer_adapter` | muxPlayer Surface 封装和 Raw I420 提交 |
 | `libs/ui` | P5 Qt Widgets 页面、控件、布局和视频网格 |
 | `libs/log_adapter` | log-cpp 的 C ABI 隔离适配器 |
-| `third_party/muxplayer` | 用户维护的 muxPlayer 源码与依赖 |
+| `third_party/muxplayer_sdk` | muxPlayer DLL、导入库和公共头文件；源码在本地 `third_party/muxplayer` 保留并由 Git 忽略 |
 
 详细模块边界见 [docs/architecture](docs/architecture/README.md)。
 

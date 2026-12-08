@@ -13,7 +13,10 @@ dependencies are stored in this repository.
 
 ## Bundled dependencies
 
-- `third_party/muxplayer`: complete user-wrapped muxPlayer source tree
+- `third_party/muxplayer_sdk`: prebuilt x64 Debug/Release renderer DLLs, import
+  libraries and public headers; see its README for SDK rebuild commands.
+- `third_party/muxplayer`: local source tree, ignored by Git and not required
+  for normal application builds.
 - `third_party/mtAudio`
 - `third_party/mtAudioPlayer`
 - `third_party/tmcore`
@@ -25,8 +28,7 @@ by `vcpkg-configuration.json`. Engine consumes it through
 crosses the `/MD` log-cpp CRT boundary.
 
 The S1 build currently enables the raw-I420 software OpenGL renderer only. Full
-muxPlayer WGL/D3D11 zero-copy sources remain in-tree and will be enabled in a
-later stage with their package dependencies.
+muxPlayer WGL/D3D11 zero-copy sources remain in the local ignored source tree.
 
 ## Environment
 

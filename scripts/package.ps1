@@ -127,6 +127,7 @@ $required = @(
   "rtcwin_log_adapter.dll",
   "log-cpp.dll",
   "fmt.dll",
+  "muxplayer_render.dll",
   "avutil-59.dll"
 )
 foreach ($file in $required) {
@@ -169,6 +170,7 @@ $runtimeChecks = @(
   "rtcwin_log_adapter.dll",
   "log-cpp.dll",
   "fmt.dll",
+  "muxplayer_render.dll",
   "avutil-59.dll",
   "msvcp140.dll",
   "vcruntime140.dll",
