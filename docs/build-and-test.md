@@ -99,6 +99,10 @@ Engine DLL are one compatibility pair.
 - S1 established the local-preview foundation; later S3/S4 work added WebRTC
   audio and SFU camera publication.
 - Local preview does not decode a loopback H.264 stream.
+- Camera publication is limited to 15 fps before I420 copying/encoding, and
+  honors lower sink frame-rate and resolution requests without queueing frames.
+  Video senders (camera and screen, P2P and SFU) have a 2.4 Mbps upper limit;
+  WebRTC congestion control can choose a lower actual bitrate.
 - WGL/D3D11 zero-copy remains the required follow-up rendering backend.
 ## S2 signaling validation
 

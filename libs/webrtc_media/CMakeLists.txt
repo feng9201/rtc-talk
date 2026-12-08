@@ -25,6 +25,7 @@ add_library(rtcwin_webrtc_media STATIC
   src/switchable_audio_device.cpp
   src/video_track_source.cpp
   src/video_track_source.h
+  src/video_send_limits.h
   src/video_pipeline.cpp
   src/video_pipeline.h
   src/video/h264_bitstream.cpp

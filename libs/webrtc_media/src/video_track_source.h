@@ -13,7 +13,7 @@ namespace rtcwin::webrtc_media {
 // thread; the class contains no Qt or Windows camera types.
 class CameraVideoTrackSource : public webrtc::AdaptedVideoTrackSource {
  public:
-  CameraVideoTrackSource() = default;
+  CameraVideoTrackSource();
   ~CameraVideoTrackSource() override = default;
 
   bool PushFrame(const VideoFrameData& frame);

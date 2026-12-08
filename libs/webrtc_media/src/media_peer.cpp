@@ -2,6 +2,7 @@
 
 #include "media_error.h"
 #include "sdp_negotiator.h"
+#include "video_send_limits.h"
 
 #include "rtc_base/logging.h"
 
@@ -12,8 +13,6 @@ namespace rtcwin::webrtc_media {
 namespace {
 
 constexpr int kAudioMaxBitrateBps = 32000;
-constexpr int kVideoMaxBitrateBps = 1200000;
-constexpr int kVideoMaxFps = 15;
 
 std::string EscapeJson(const std::string& value) {
   std::string result;

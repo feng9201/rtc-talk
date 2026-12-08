@@ -301,6 +301,16 @@ if(RTCWIN_BUILD_WEBRTC_MEDIA)
   )
 endif()
 if(RTCWIN_BUILD_WEBRTC_MEDIA)
+  add_executable(rtcwin_camera_video_source_test camera_video_source_test.cpp)
+  target_link_libraries(rtcwin_camera_video_source_test PRIVATE
+    rtcwin_webrtc_media rtcwin_webrtc)
+  target_include_directories(rtcwin_camera_video_source_test PRIVATE
+    "${CMAKE_SOURCE_DIR}/libs/webrtc_media/src")
+  target_compile_options(rtcwin_camera_video_source_test PRIVATE /utf-8 /EHsc /GR /W3)
+  set_target_properties(rtcwin_camera_video_source_test PROPERTIES
+    CXX_STANDARD 20 MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+  add_test(NAME rtcwin_camera_video_source_test COMMAND rtcwin_camera_video_source_test)
+  set_tests_properties(rtcwin_camera_video_source_test PROPERTIES TIMEOUT 10)
   add_executable(rtcwin_capture_resolution_smoke capture_resolution_smoke.cpp)
   target_link_libraries(rtcwin_capture_resolution_smoke PRIVATE rtcwin_webrtc_media rtcwin_webrtc)
   target_include_directories(rtcwin_capture_resolution_smoke PRIVATE "${CMAKE_SOURCE_DIR}/libs/webrtc_media/src")

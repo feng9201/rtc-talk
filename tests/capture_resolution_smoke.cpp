@@ -1,6 +1,7 @@
 // Manual, short hardware smoke: no network and no images saved.
 #include "desktop_video_source.h"
 #include "video/mf_h264_codec.h"
+#include "video_send_limits.h"
 #include "api/make_ref_counted.h"
 #include "rtc_base/logging.h"
 #include <algorithm>
@@ -19,7 +20,8 @@ bool CheckCodecLatency() {
   constexpr int fps = 15;
   rtcwin::webrtc_media::MfH264Encoder encoder;
   rtcwin::webrtc_media::MfH264Decoder decoder;
-  if (!encoder.Open(width, height, fps, 4000000)) return false;
+  if (!encoder.Open(width, height, fps,
+                    rtcwin::webrtc_media::kVideoMaxBitrateBps)) return false;
   std::vector<uint8_t> nv12(static_cast<size_t>(width) * height * 3 / 2, 128);
   std::vector<std::chrono::steady_clock::time_point> captured(frames + 1);
   const auto start = std::chrono::steady_clock::now();
@@ -107,7 +109,8 @@ bool CaptureSize(bool native, int* width, int* height) {
 bool EncodeDecode(int width, int height) {
   rtcwin::webrtc_media::MfH264Encoder encoder;
   rtcwin::webrtc_media::MfH264Decoder decoder;
-  if (!encoder.Open(width, height, 15, 4000000)) {
+  if (!encoder.Open(width, height, 15,
+                    rtcwin::webrtc_media::kVideoMaxBitrateBps)) {
     std::cerr << "encoder open failed " << width << 'x' << height << '\n'; return false;
   }
   std::vector<uint8_t> nv12(static_cast<size_t>(width) * height * 3 / 2, 128);
