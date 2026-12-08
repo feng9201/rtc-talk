@@ -1,6 +1,9 @@
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { createServer, request, type IncomingHttpHeaders, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { pipeline } from 'node:stream';
 import type { Logger } from '../logger.js';
 import { TalkError } from '../gateway/protocol.js';
+
+const downloadPath = '/cloudflared-fips-linux-amd64';
 
 export interface HealthInfo {
   ok: boolean;
@@ -38,7 +41,38 @@ function sendBody(
   res.end(data);
 }
 
+function proxyDownload(req: IncomingMessage, res: ServerResponse): void {
+  const headers: IncomingHttpHeaders = {};
+  for (const name of ['range', 'if-range', 'if-match', 'if-none-match', 'if-modified-since', 'if-unmodified-since']) {
+    const value = req.headers[name];
+    if (value !== undefined) headers[name] = value;
+  }
+
+  const upstream = request({
+    hostname: '127.0.0.1',
+    port: 8090,
+    path: downloadPath,
+    method: req.method,
+    headers,
+  }, (response) => {
+    delete response.headers.connection;
+    delete response.headers['keep-alive'];
+    delete response.headers['transfer-encoding'];
+    res.writeHead(response.statusCode ?? 502, response.headers);
+    pipeline(response, res, () => {});
+  });
+  upstream.setTimeout(15_000, () => upstream.destroy());
+  upstream.on('error', () => {
+    if (!res.destroyed && !res.headersSent) sendBody(res, 502, { error: 'download_unavailable' });
+  });
+  res.once('close', () => {
+    if (!res.writableFinished) upstream.destroy();
+  });
+  upstream.end();
+}
+
 export function createHttpServer(opts: HttpServerOptions): Server {
+  const downloadEnabled = process.env.TALK_CLOUDFLARED_DOWNLOAD === '1';
   const routes: Record<string, Route> = {
     ...opts.routes,
     '/healthz': () => {
@@ -48,6 +82,10 @@ export function createHttpServer(opts: HttpServerOptions): Server {
   };
   return createServer((req: IncomingMessage, res: ServerResponse) => {
     const url = new URL(req.url ?? '/', 'http://localhost');
+    if (downloadEnabled && url.pathname === downloadPath && (req.method === 'GET' || req.method === 'HEAD')) {
+      proxyDownload(req, res);
+      return;
+    }
     const route = req.method === 'GET' ? routes[url.pathname] : undefined;
     if (!route) {
       sendBody(res, 404, { error: 'not_found' });

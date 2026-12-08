@@ -1,0 +1,15 @@
+[Unit]
+Description=RTC Talk artifact download server
+After=network.target
+
+[Service]
+User=talk
+ExecStart=/opt/talk/downloads/rtc-download-server -listen 127.0.0.1:8090 -file /opt/talk/downloads/cloudflared-fips-linux-amd64
+Restart=on-failure
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target
