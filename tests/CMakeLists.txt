@@ -264,31 +264,37 @@ set_target_properties(rtcwin_signaling_smoke PROPERTIES
   MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
 )
 if(RTCWIN_BUILD_WEBRTC_MEDIA)
-  add_executable(rtcwin_media_mode_display_test media_mode_display_test.cpp)
-  target_link_libraries(rtcwin_media_mode_display_test PRIVATE
-    rtcwin_ui nlohmann_json::nlohmann_json asio::asio ws2_32 mswsock)
-  target_include_directories(rtcwin_media_mode_display_test PRIVATE
-    "${CMAKE_SOURCE_DIR}/libs/signaling/include" "${CMAKE_SOURCE_DIR}/third_party")
-  target_compile_definitions(rtcwin_media_mode_display_test PRIVATE
-    ASIO_STANDALONE _WEBSOCKETPP_CPP11_STL_ _WIN32_WINNT=0x0601
-    WIN32_LEAN_AND_MEAN NOMINMAX _WINSOCK_DEPRECATED_NO_WARNINGS)
-  target_compile_options(rtcwin_media_mode_display_test PRIVATE /utf-8 /EHsc /GR /W3)
-  set_target_properties(rtcwin_media_mode_display_test PROPERTIES
-    CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON
-    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
-  add_test(NAME rtcwin_media_mode_display_test COMMAND rtcwin_media_mode_display_test -platform offscreen)
-  set_tests_properties(rtcwin_media_mode_display_test PROPERTIES
-    ENVIRONMENT "QT_QPA_PLATFORM_PLUGIN_PATH=${rtcwin_qt_platform_plugins}"
-    TIMEOUT 25)
-  add_executable(rtcwin_sfu_early_offer_test sfu_early_offer_test.cpp)
-  target_link_libraries(rtcwin_sfu_early_offer_test PRIVATE
-    rtcwin_engine rtcwin_client_api rtcwin_signaling rtcwin_webrtc_media ws2_32 mswsock)
-  set_target_properties(rtcwin_sfu_early_offer_test PROPERTIES
-    CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON
-    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-  target_compile_options(rtcwin_sfu_early_offer_test PRIVATE /utf-8 /EHsc)
-  add_test(NAME rtcwin_sfu_early_offer_test COMMAND rtcwin_sfu_early_offer_test)
-  set_tests_properties(rtcwin_sfu_early_offer_test PROPERTIES TIMEOUT 15)
+  foreach(test_name IN ITEMS media_mode_display_test session_recovery_test)
+    set(target rtcwin_${test_name})
+    add_executable(${target} ${test_name}.cpp)
+    target_link_libraries(${target} PRIVATE
+      rtcwin_ui nlohmann_json::nlohmann_json asio::asio ws2_32 mswsock)
+    target_include_directories(${target} PRIVATE
+      "${CMAKE_SOURCE_DIR}/libs/signaling/include" "${CMAKE_SOURCE_DIR}/third_party")
+    target_compile_definitions(${target} PRIVATE
+      ASIO_STANDALONE _WEBSOCKETPP_CPP11_STL_ _WIN32_WINNT=0x0601
+      WIN32_LEAN_AND_MEAN NOMINMAX _WINSOCK_DEPRECATED_NO_WARNINGS)
+    target_compile_options(${target} PRIVATE /utf-8 /EHsc /GR /W3)
+    set_target_properties(${target} PROPERTIES
+      CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON
+      MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+    add_test(NAME ${target} COMMAND ${target} -platform offscreen)
+    set_tests_properties(${target} PROPERTIES
+      ENVIRONMENT "QT_QPA_PLATFORM_PLUGIN_PATH=${rtcwin_qt_platform_plugins}"
+      TIMEOUT 25)
+  endforeach()
+  foreach(test_name IN ITEMS sfu_early_offer_test media_recovery_test)
+    set(target rtcwin_${test_name})
+    add_executable(${target} ${test_name}.cpp)
+    target_link_libraries(${target} PRIVATE
+      rtcwin_engine rtcwin_client_api rtcwin_signaling rtcwin_webrtc_media ws2_32 mswsock)
+    set_target_properties(${target} PROPERTIES
+      CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON
+      MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(${target} PRIVATE /utf-8 /EHsc)
+    add_test(NAME ${target} COMMAND ${target})
+    set_tests_properties(${target} PROPERTIES TIMEOUT 15)
+  endforeach()
   add_executable(rtcwin_audio_devices_probe audio_devices_probe.cpp)
   target_link_libraries(rtcwin_audio_devices_probe PRIVATE rtcwin_webrtc_media)
   target_compile_options(rtcwin_audio_devices_probe PRIVATE

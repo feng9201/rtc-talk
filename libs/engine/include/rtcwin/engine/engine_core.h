@@ -42,7 +42,8 @@ class EngineCore final {
     std::function<void()> task;
   };
 
-  void PostToWorker(std::function<void()> task);
+  enum class TaskKind { Media, Session };
+  void PostToWorker(std::function<void()> task, TaskKind kind);
   void PostToSignaling(std::function<void()> task);
   void WorkerLoop();
   void RegisterCommandHandlers();

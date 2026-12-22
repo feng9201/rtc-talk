@@ -6,7 +6,9 @@
 #include "rtcwin/signaling/protocol.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <limits>
 #include <mutex>
 #include <utility>
 
@@ -14,6 +16,15 @@ namespace rtcwin::engine {
 namespace {
 
 using signaling::Json;
+
+constexpr int kDefaultResumeTtl = 60;
+
+int PositiveSeconds(const Json& data, const char* key, int fallback) {
+  const auto it = data.find(key);
+  if (it == data.end() || !it->is_number_integer() || *it <= 0 ||
+      *it > (std::numeric_limits<int>::max)()) return fallback;
+  return it->get<int>();
+}
 
 int ResponseCode(const Json& result) {
   return result.value("error", Json::object()).value("code", 500);
@@ -30,7 +41,8 @@ bool HasP2pAllocation(const Json& data) {
   const Json session = allocation.value("session", Json());
   const Json peer = allocation.value("peer", Json());
   return session.is_string() && !session.get_ref<const std::string&>().empty() &&
-         peer.is_string() && !peer.get_ref<const std::string&>().empty();
+         peer.is_string() && !peer.get_ref<const std::string&>().empty() &&
+         (allocation.value("role", "") == "offerer" || allocation.value("role", "") == "answerer");
 }
 
 std::vector<webrtc_media::IceServer> ParseIceServers(const Json& value) {
@@ -67,7 +79,8 @@ struct SessionController::Impl {
   explicit Impl(Context context)
       : context(std::move(context)),
         heartbeat_timer(context.signaling.context()),
-        reconnect_timer(context.signaling.context()) {}
+        reconnect_timer(context.signaling.context()),
+        resume_deadline(context.signaling.context()) {}
 
   void ConnectAndJoin(const EngineCommand& command) {
     if (!command.data.is_object()) {
@@ -150,10 +163,15 @@ struct SessionController::Impl {
       talk = talk_mode;
       session_id_.clear();
       has_joined_ = false;
-      reconnect_controller_.Reset();
+      pending_leave_ = 0;
     }
     const std::uint64_t generation =
         context.session.BeginConnect(command.id, media_mode == "p2p");
+    context.signaling.Post([this, generation] {
+      if (!context.session.IsCurrent(generation)) return;
+      CancelHeartbeat();
+      resume_ttl = kDefaultResumeTtl;
+    });
     context.media.Configure(media_config, uid);
     context.media.Reset();
     Notify("session.state",
@@ -183,10 +201,11 @@ struct SessionController::Impl {
           [this, generation](Json) {
             if (context.session.IsGeneration(generation) &&
                 !context.session.IsCurrent(generation)) {
-              context.signaling.Dispose();
+              // Dispose is permanent. Keep the transport reusable for the next room.
+              context.signaling.Abort(409, "forced P2P rejected");
             }
           });
-      const bool joined = has_joined_;
+      const bool joined = has_joined_ && !context.session.JoinPending(generation);
       fail_session(409, message);
       if (joined) {
         Notify("session.closed",
@@ -197,8 +216,9 @@ struct SessionController::Impl {
     connection_attempt_ = [this, generation, url, token, uid, room_id, display,
                            media_mode, talk_mode, audio_requested,
                            fail_session, reject_forced_p2p] {
+    const auto attempt = ++attempt_;
     signaling::SignalingClient::Handlers handlers;
-    handlers.on_open = [this, generation, uid, room_id, display, media_mode,
+    handlers.on_open = [this, generation, attempt, uid, room_id, display, media_mode,
                         talk_mode, audio_requested, fail_session, reject_forced_p2p] {
       if (!context.session.IsCurrent(generation)) return;
       Json hello = {
@@ -220,9 +240,9 @@ struct SessionController::Impl {
       }
       context.signaling.Request(
           "session.hello", hello,
-          [this, generation, uid, room_id, display, media_mode, talk_mode,
+          [this, generation, attempt, uid, room_id, display, media_mode, talk_mode,
            audio_requested, fail_session, reject_forced_p2p](Json result) {
-            if (!context.session.IsCurrent(generation)) return;
+            if (attempt != attempt_ || !context.session.IsCurrent(generation)) return;
             if (!result.value("ok", false)) {
               if (context.session.snapshot().phase ==
                   SessionPhase::Reconnecting) {
@@ -233,31 +253,60 @@ struct SessionController::Impl {
               return;
             }
             const Json hello_data = result.value("data", Json::object());
+            CancelHeartbeat();
             session_id_ = hello_data.value("session_id", session_id_);
+            resume_ttl = PositiveSeconds(hello_data, "resume_ttl", kDefaultResumeTtl);
+            heartbeat_seconds = std::min(PositiveSeconds(hello_data, "heartbeat_interval", 15), 30);
             LOG_INFO(
-                "session hello ok session={} resumed={} ice_servers={} heartbeat={}",
+                "session hello ok session={} resumed={} ice_servers={} heartbeat={} resume_ttl={}",
                 hello_data.value("session_id", std::string()),
                 hello_data.value("resumed", false),
                 hello_data.value("ice_servers", Json::array()).size(),
-                hello_data.value("heartbeat_interval", 15));
+                heartbeat_seconds, resume_ttl);
             context.media.SetIceServers(ParseIceServers(
                 hello_data.value("ice_servers", Json::array())));
             const bool resumed = hello_data.value("resumed", false);
-            if (resumed) {
-              const Json resumed_room = hello_data.value("room", Json::object());
-              if (media_mode == "p2p" &&
-                  resumed_room.value("media_mode", std::string()) != "p2p") {
+            const Json view = hello_data.value("room", Json{});
+            const Json info = view.is_object() ? view.value("room", Json{}) : Json{};
+            const bool same_room = info.is_object() && info.contains("room_id") &&
+                                   info["room_id"] == room_id;
+            // Before the first join a valid session can legitimately have no room.
+            // Once admitted, missing membership must never trigger an automatic join.
+            if (resumed && !same_room && (has_joined_ || !view.is_null())) {
+              EndRoom(generation, Json{{"reason", "membership_lost"}});
+              return;
+            }
+            if (resumed && same_room && !context.session.JoinPending(generation)) {
+              const auto mode = view.value("media_mode", std::string());
+              const bool valid_p2p = mode == "p2p" && HasP2pAllocation(view);
+              if (media_mode == "p2p" && !valid_p2p) {
                 reject_forced_p2p();
                 return;
               }
-              reconnect_controller_.Reset();
+              if (!valid_p2p && mode != "sfu") {
+                EndRoom(generation, Json{{"reason", "rejoin_failed"},
+                                         {"message", "服务端返回的媒体分配无效"}});
+                return;
+              }
               if (!context.session.MarkSignalingReady(generation) ||
                   !context.session.MarkResumed(generation)) {
                 return;
               }
-              ScheduleHeartbeat(
-                  hello_data.value("heartbeat_interval", 15), generation);
-              Notify("session.resumed", hello_data);
+              ScheduleHeartbeat(generation, attempt);
+              context.post_to_worker([this, generation, attempt, snapshot = hello_data,
+                                      received = std::chrono::steady_clock::now()]() mutable {
+                if (attempt != attempt_ || !context.session.IsCurrent(generation) ||
+                    !context.session.joined()) return;
+                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - received).count();
+                const auto now = snapshot.value("server_time", std::int64_t{0});
+                context.media.ReconcileAfterResume(snapshot.at("room"), generation,
+                                                   now > 0 ? now + elapsed : 0);
+                if (attempt == attempt_ && context.session.IsCurrent(generation) &&
+                    context.session.joined()) {
+                  Notify("session.resumed", snapshot);
+                }
+              });
               context.signaling.Request(
                   "room.subscribeLevels", Json{{"enabled", true}},
                   [this, generation](Json level_result) {
@@ -270,10 +319,8 @@ struct SessionController::Impl {
                   });
               return;
             }
-            reconnect_controller_.Reset();
             if (!context.session.MarkSignalingReady(generation)) return;
-            ScheduleHeartbeat(
-                hello_data.value("heartbeat_interval", 15), generation);
+            ScheduleHeartbeat(generation, attempt);
             if (!context.session.MarkJoiningRoom(generation)) return;
             Json join = {
                 {"room_id", room_id},
@@ -283,51 +330,60 @@ struct SessionController::Impl {
                   {"video", {{"send", false}}}}},
                 {"policy",
                  {{"talk_mode", talk_mode}, {"media_mode", media_mode}}}};
+            auto accept_join = [this, generation, room_id, media_mode,
+                                reject_forced_p2p](const Json& data) {
+              if (media_mode == "p2p" &&
+                  (data.value("media_mode", std::string()) != "p2p" ||
+                   (!data.value("peers", Json::array()).empty() &&
+                    !HasP2pAllocation(data)))) {
+                reject_forced_p2p();
+                return;
+              }
+              LOG_INFO("room join ok room={} media_mode={} peers={}",
+                       room_id,
+                       data.value("media_mode", std::string("sfu")),
+                       data.value("peers", Json::array()).size());
+              SessionMediaMode selected_mode =
+                  SessionStateMachine::ParseMediaMode(
+                      data.value("media_mode", std::string()));
+              if (selected_mode == SessionMediaMode::Unknown) {
+                if (data.contains("p2p") && data["p2p"].is_object()) {
+                  selected_mode = SessionMediaMode::P2p;
+                } else if (media_mode == "p2p") {
+                  selected_mode = SessionMediaMode::P2p;
+                } else {
+                  selected_mode = SessionMediaMode::Sfu;
+                }
+              }
+              if (!context.session.MarkJoined(generation, selected_mode,
+                                              false)) {
+                return;
+              }
+              has_joined_ = true;
+              context.post_to_worker([this, data, generation] {
+                FinalizeJoin(data, generation);
+              });
+            };
+            if (resumed && same_room) {
+              // The first room.join succeeded but its response was lost.
+              accept_join(view);
+              return;
+            }
             context.signaling.Request(
                 "room.join", join,
-                [this, generation, room_id, media_mode,
-                 fail_session, reject_forced_p2p](Json joined) {
-                  if (!context.session.IsCurrent(generation)) return;
+                [this, generation, attempt, accept_join, fail_session](Json joined) {
+                  if (attempt != attempt_ || !context.session.IsCurrent(generation) ||
+                      context.session.snapshot().phase != SessionPhase::JoiningRoom) return;
                   if (!joined.value("ok", false)) {
-                    fail_session(ResponseCode(joined),
-                                 ResponseMessage(joined));
-                    return;
-                  }
-                  const Json data = joined.value("data", Json::object());
-                  if (media_mode == "p2p" &&
-                      (data.value("media_mode", std::string()) != "p2p" ||
-                       (!data.value("peers", Json::array()).empty() &&
-                        !HasP2pAllocation(data)))) {
-                    reject_forced_p2p();
-                    return;
-                  }
-                  LOG_INFO("room join ok room={} media_mode={} peers={}",
-                           room_id,
-                           data.value("media_mode", std::string("sfu")),
-                           data.value("peers", Json::array()).size());
-                  SessionMediaMode selected_mode =
-                      SessionStateMachine::ParseMediaMode(
-                          data.value("media_mode", std::string()));
-                  if (selected_mode == SessionMediaMode::Unknown) {
-                    if (data.contains("p2p") && data["p2p"].is_object()) {
-                      selected_mode = SessionMediaMode::P2p;
-                    } else if (media_mode == "p2p") {
-                      selected_mode = SessionMediaMode::P2p;
+                    if (has_joined_ && !context.session.JoinPending(generation)) {
+                      EndRoom(generation, Json{{"reason", "rejoin_failed"},
+                                               {"message", ResponseMessage(joined)}});
                     } else {
-                      selected_mode = SessionMediaMode::Sfu;
+                      fail_session(ResponseCode(joined), ResponseMessage(joined));
                     }
-                  }
-                  if (!context.session.MarkJoined(generation, selected_mode,
-                                                  false)) {
                     return;
                   }
-                  has_joined_ = true;
-                  const std::uint64_t id =
-                      context.session.TakeJoinCommand(generation);
-                  context.post_to_worker(
-                      [this, id, data, generation] {
-                        FinalizeJoin(id, data, generation);
-                      });
+                  accept_join(joined.value("data", Json::object()));
                 });
           });
     };
@@ -337,6 +393,22 @@ struct SessionController::Impl {
       const std::string type = message.value("type", std::string());
       const std::string method = message.value("method", std::string());
       const Json data = message.value("data", Json::object());
+      if (type == "ntf" && method == "p2p.close") {
+        if (pending_leave_ != 0 || context.session.snapshot().phase == SessionPhase::Leaving)
+          return;
+        const auto session = data.value("session", std::string());
+        context.post_to_worker([this, generation, session, reject_forced_p2p] {
+          if (context.media.HandleP2pClose(session, generation) &&
+              context.session.snapshot().force_p2p) {
+            context.signaling.Post(reject_forced_p2p);
+          }
+        });
+        return;
+      }
+      if (type == "ntf" && method == "room.closed") {
+        EndRoom(generation, data);
+        return;
+      }
       if (media_mode == "p2p") {
         const std::string mode =
             data.value("mode", data.value("media_mode", std::string()));
@@ -380,15 +452,18 @@ struct SessionController::Impl {
       }
     };
 
-    handlers.on_closed = [this, generation](
+    handlers.on_closed = [this, generation, attempt](
                              const signaling::SignalingClient::CloseInfo& info) {
-      if (!context.session.IsCurrent(generation)) return;
+      if (attempt != attempt_ || !context.session.IsCurrent(generation)) return;
       if (context.session.snapshot().phase == SessionPhase::Leaving) return;
+      if (pending_leave_ != 0) {
+        EndRoom(generation, Json{{"reason", "local_leave"}});
+        return;
+      }
       if (info.fatal) {
         const std::uint64_t id = context.session.TakeJoinCommand(generation);
         context.session.MarkFailed(generation);
-        heartbeat_timer.cancel();
-        reconnect_timer.cancel();
+        CancelHeartbeat();
         context.post_to_worker([this, generation] {
           if (context.session.IsGeneration(generation)) context.media.Reset();
         });
@@ -426,39 +501,57 @@ struct SessionController::Impl {
     connection_attempt_();
   }
 
+  void ExpireReconnect(std::uint64_t generation) {
+    if (!context.session.IsCurrent(generation) ||
+        context.session.snapshot().phase != SessionPhase::Reconnecting) return;
+    const std::uint64_t id = context.session.TakeJoinCommand(generation);
+    context.session.MarkFailed(generation);
+    CancelHeartbeat();
+    context.signaling.Abort(408, "resume expired");
+    context.post_to_worker([this, generation] {
+      if (context.session.IsGeneration(generation)) context.media.Reset();
+    });
+    Notify("session.closed",
+           Json{{"reason", "resume_expired"},
+                {"fatal", true},
+                {"message", "会话恢复超时，请重新入房"}});
+    if (id != 0) {
+      EmitResponse(id, "session.connectAndJoin", false, 408,
+                   "会话恢复超时");
+    }
+  }
+
   void ScheduleReconnect(std::uint64_t generation) {
     if (!context.session.IsCurrent(generation)) return;
+    if (!context.session.MarkReconnecting(generation) &&
+        context.session.snapshot().phase != SessionPhase::Reconnecting) return;
+    ++attempt_;  // Reject pending callbacks before aborting or replacing the socket.
+    heartbeat_timer.cancel();
     const auto now = ReconnectController::Clock::now();
     if (!reconnect_controller_.active()) {
-      reconnect_controller_.Begin(now, 60);
+      reconnect_controller_.Begin(now, resume_ttl);
+      // Backoff and even an in-flight handshake cannot extend this window.
+      resume_deadline.expires_at(now + std::chrono::seconds(resume_ttl));
+      resume_deadline.async_wait([this, generation](const asio::error_code& error) {
+        if (!error && reconnect_controller_.active()) ExpireReconnect(generation);
+      });
     }
     const auto decision = reconnect_controller_.Next(now);
-    if (decision.expired || !decision.retry) {
-      const std::uint64_t id = context.session.TakeJoinCommand(generation);
-      context.session.MarkFailed(generation);
-      heartbeat_timer.cancel();
-      reconnect_timer.cancel();
-      context.post_to_worker([this, generation] {
-        if (context.session.IsGeneration(generation)) context.media.Reset();
-      });
-      Notify("session.closed",
-             Json{{"reason", "resume_expired"},
-                  {"fatal", true},
-                  {"message", "会话恢复超时，请重新入房"}});
-      if (id != 0) {
-        EmitResponse(id, "session.connectAndJoin", false, 408,
-                     "会话恢复超时");
-      }
+    if (!decision.retry) {
+      ExpireReconnect(generation);
       return;
     }
-    context.session.MarkReconnecting(generation);
-    heartbeat_timer.cancel();
+    const int delay = resume_ttl == 1 && decision.attempt == 1 ? 0 : decision.delay_seconds;
+    if (now + std::chrono::seconds(delay) >= resume_deadline.expiry()) {
+      Notify("session.reconnecting", Json{{"attempt", decision.attempt}, {"room_id", room},
+                                           {"waiting_expiry", true}});
+      return;
+    }
     Notify("session.reconnecting",
            Json{{"attempt", decision.attempt},
-                {"delay_seconds", decision.delay_seconds},
+                {"delay_seconds", delay},
                 {"room_id", room}});
-    reconnect_timer.expires_after(
-        std::chrono::seconds(decision.delay_seconds));
+    reconnect_timer.expires_after(std::chrono::seconds(delay));
     reconnect_timer.async_wait([this, generation](const asio::error_code& error) {
       if (error || !context.session.IsCurrent(generation) ||
           context.session.snapshot().phase != SessionPhase::Reconnecting) {
@@ -477,8 +570,7 @@ struct SessionController::Impl {
     }
     if (session.phase == SessionPhase::Reconnecting) {
       context.signaling.Post([this] {
-        reconnect_timer.cancel();
-        reconnect_controller_.Reset();
+        CancelHeartbeat();
       });
       context.session.MarkDisconnected();
       context.post_to_worker([this, command] {
@@ -491,8 +583,7 @@ struct SessionController::Impl {
     }
     if (session.phase != SessionPhase::Joined || current_room.empty()) {
       context.signaling.Post([this] {
-        reconnect_timer.cancel();
-        reconnect_controller_.Reset();
+        CancelHeartbeat();
       });
       EmitResponse(command.id, command.method, true, 0, {},
                    Json::object());
@@ -500,16 +591,19 @@ struct SessionController::Impl {
     }
     context.signaling.Post([this] { reconnect_timer.cancel(); });
     const std::uint64_t generation = session.generation;
+    pending_leave_ = command.id;
     context.signaling.Request(
         "room.leave", {{"room_id", current_room}},
         [this, id = command.id, generation](Json result) {
           if (!context.session.IsCurrent(generation)) return;
           if (!result.value("ok", false)) {
+            pending_leave_ = 0;
             EmitResponse(id, "room.leave", false, ResponseCode(result),
                          ResponseMessage(result));
             return;
           }
           if (!context.session.MarkLeaving(generation)) return;
+          pending_leave_ = 0;
           context.post_to_worker([this, id, generation] {
             if (!context.session.IsGeneration(generation)) return;
             context.session.MarkDisconnected();
@@ -528,9 +622,7 @@ struct SessionController::Impl {
       context.session.MarkDisconnected();
     }
     context.signaling.Post([this] {
-      heartbeat_timer.cancel();
-      reconnect_timer.cancel();
-      reconnect_controller_.Reset();
+      CancelHeartbeat();
       context.signaling.Dispose();
     });
     context.post_to_worker([this, command] {
@@ -655,9 +747,9 @@ struct SessionController::Impl {
     }
     const std::uint64_t generation = session.generation;
     context.signaling.Post([this, generation] {
-      if (!context.session.IsCurrent(generation)) return;
-      context.signaling.Abort(1006, "network change");
+      if (!context.session.IsCurrent(generation) || !context.session.signaling_ready()) return;
       ScheduleReconnect(generation);
+      context.signaling.Abort(1006, "network change");
     });
     EmitResponse(command.id, command.method, true, 0, {},
                  Json{{"scheduled", true}});
@@ -666,12 +758,40 @@ struct SessionController::Impl {
   void CancelHeartbeat() {
     heartbeat_timer.cancel();
     reconnect_timer.cancel();
+    resume_deadline.cancel();
     reconnect_controller_.Reset();
+    ping_pending = false;
+    ping_timeouts = 0;
   }
 
  private:
-  void FinalizeJoin(std::uint64_t command_id, const Json& data,
-                    std::uint64_t generation) {
+  // Signaling thread. Invalidate callbacks before releasing media on the worker.
+  void EndRoom(std::uint64_t generation, const Json& data) {
+    if (!context.session.IsCurrent(generation) ||
+        context.session.snapshot().phase == SessionPhase::Leaving) return;
+    context.session.MarkFailed(generation);
+    const auto join_id = context.session.TakeJoinCommand(generation);
+    const auto leave_id = pending_leave_.exchange(0);
+    CancelHeartbeat();
+    LOG_INFO("room ended generation={} reason={} join={} leave={}", generation,
+             data.value("reason", std::string()), join_id, leave_id);
+    context.signaling.Abort(480, "room closed");
+    context.post_to_worker([this, generation, data, join_id, leave_id] {
+      if (!context.session.IsGeneration(generation)) return;
+      context.media.Reset();
+      context.session.MarkDisconnected();
+      if (leave_id) {
+        // The server can notify the last participant before replying to room.leave.
+        EmitResponse(leave_id, "room.leave", true, 0, {}, Json::object());
+      } else if (join_id) {
+        EmitResponse(join_id, "session.connectAndJoin", false, 409, "入房期间房间已关闭");
+      } else {
+        Notify("room.closed", data);
+      }
+    });
+  }
+
+  void FinalizeJoin(const Json& data, std::uint64_t generation) {
     if (!context.session.IsCurrent(generation) ||
         context.session.snapshot().phase != SessionPhase::Joined) {
       return;
@@ -685,7 +805,8 @@ struct SessionController::Impl {
           context.media.Initialize(data, generation, &media_error);
       error = media_error.message;
     }
-    if (!context.session.SetMediaEnabled(generation, initialized)) return;
+    std::uint64_t command_id = 0;
+    if (!context.session.CompleteJoin(generation, initialized, command_id)) return;
     Json response = data;
     response["media_mode"] =
         SessionStateMachine::MediaModeName(context.session.media_mode());
@@ -694,6 +815,8 @@ struct SessionController::Impl {
     if (command_id != 0) {
       EmitResponse(command_id, "session.connectAndJoin", true, 0, {},
                    response);
+    } else {
+      Notify("session.rejoined", response);
     }
     Notify("session.ready", response);
     context.media.Start(generation);
@@ -722,29 +845,38 @@ struct SessionController::Impl {
         });
   }
 
-  void ScheduleHeartbeat(int seconds, std::uint64_t generation) {
-    if (!context.session.IsCurrent(generation) ||
-        !context.session.signaling_ready()) {
-      return;
-    }
-    heartbeat_seconds = std::clamp(seconds, 1, 30);
+  void ScheduleHeartbeat(std::uint64_t generation, std::uint64_t attempt) {
     heartbeat_timer.expires_after(std::chrono::seconds(heartbeat_seconds));
-    heartbeat_timer.async_wait([this, generation](
-                                   const asio::error_code& timer_error) {
-      if (timer_error) return;
-      if (!context.session.IsCurrent(generation) ||
-          !context.session.signaling_ready()) {
-        return;
-      }
-      context.signaling.Request(
-          "session.ping", Json::object(), [this, generation](Json result) {
-            if (!context.session.IsCurrent(generation)) return;
-            if (result.value("ok", false)) return;
-            Notify("session.error",
-                   Json{{"code", ResponseCode(result)},
-                        {"message", ResponseMessage(result)}});
+    heartbeat_timer.async_wait([this, generation, attempt](const asio::error_code& error) {
+      if (error || attempt != attempt_ || !context.session.IsCurrent(generation) ||
+          !context.session.signaling_ready()) return;
+      ScheduleHeartbeat(generation, attempt);
+      if (ping_pending || pending_leave_ != 0) return;
+      ping_pending = true;
+      context.signaling.Request("session.ping", Json::object(),
+          [this, generation, attempt](Json result) {
+            if (attempt != attempt_ || !context.session.IsCurrent(generation) ||
+                !context.session.signaling_ready()) return;
+            ping_pending = false;
+            if (result.value("ok", false)) {
+              if (ping_timeouts) Notify("session.heartbeatRestored", Json::object());
+              ping_timeouts = 0;
+              return;
+            }
+            const int code = ResponseCode(result);
+            if (code != 504 && code != 480) {
+              ping_timeouts = 0;
+              Notify("session.error", Json{{"code", code}, {"message", ResponseMessage(result)}});
+              return;
+            }
+            if (++ping_timeouts == 1) {
+              Notify("session.heartbeatDelayed", Json{{"code", code}});
+            } else if (pending_leave_ == 0) {
+              LOG_WARN("heartbeat failed twice generation={} attempt={}", generation, attempt);
+              ScheduleReconnect(generation);
+              context.signaling.Abort(1006, "heartbeat timeout");
+            }
           });
-      ScheduleHeartbeat(heartbeat_seconds, generation);
     });
   }
 
@@ -765,10 +897,16 @@ struct SessionController::Impl {
   std::string talk;
   std::string session_id_;
   bool has_joined_ = false;
+  std::atomic<std::uint64_t> attempt_{0};
+  std::atomic<std::uint64_t> pending_leave_{0};
   ReconnectController reconnect_controller_;
+  int resume_ttl = kDefaultResumeTtl;
   int heartbeat_seconds = 15;
+  int ping_timeouts = 0;
+  bool ping_pending = false;
   asio::steady_timer heartbeat_timer;
   asio::steady_timer reconnect_timer;
+  asio::steady_timer resume_deadline;
   std::function<void()> connection_attempt_;
 };
 

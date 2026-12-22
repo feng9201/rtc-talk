@@ -27,11 +27,9 @@ int main() {
   const std::uint64_t first = state.BeginConnect(101);
   Expect(first != 0, "first generation is zero");
   Expect(state.IsCurrent(first), "new generation is not current");
-  Expect(state.TakeJoinCommand(first) == 101,
-         "join command was not retained");
-  Expect(state.TakeJoinCommand(first) == 0,
-         "join command was returned twice");
-
+  std::uint64_t join_id = 0;
+  Expect(!state.CompleteJoin(first, true, join_id) && state.JoinPending(first),
+         "early completion consumed the join command");
   Expect(!state.MarkJoined(first, SessionMediaMode::Sfu, false),
          "joined accepted before hello");
   Expect(state.MarkSignalingReady(first), "hello transition failed");
@@ -40,7 +38,10 @@ int main() {
          "unknown mode has no name");
   Expect(state.MarkJoined(first, SessionMediaMode::P2p, false),
          "joined transition failed");
-  Expect(state.SetMediaEnabled(first, true), "media enable failed");
+  Expect(state.CompleteJoin(first, true, join_id) && join_id == 101,
+         "join completion lost the original command");
+  Expect(!state.JoinPending(first) && state.TakeJoinCommand(first) == 0,
+         "join command was returned twice");
   Expect(state.MarkReconnecting(first), "reconnecting transition failed");
   Expect(!state.media_ready(), "media stayed ready while reconnecting");
   Expect(state.MarkSignalingReady(first), "resume signaling transition failed");

@@ -122,12 +122,15 @@ struct MediaOrchestrator::Impl {
     const bool ok = media_session->Initialize(
         media_config,
         [this, generation](std::string method, std::string data) {
+          const auto epoch = p2p_epoch.load();
           context.post_to_worker(
-              [this, generation, method = std::move(method),
+              [this, generation, epoch, method = std::move(method),
                data = std::move(data)] {
                 if (!context.session.IsCurrent(generation)) return;
                 try {
-                  HandleMediaEvent(method, Json::parse(data), generation);
+                  const auto event = Json::parse(data);
+                  if (event.value("pc", "") == "p2p" && epoch != p2p_epoch.load()) return;
+                  HandleMediaEvent(method, event, generation);
                 } catch (const std::exception& error) {
                   LOG_WARN("discard invalid media event method={} error={}",
                            method, error.what());
@@ -178,7 +181,9 @@ struct MediaOrchestrator::Impl {
     if (!context.session.media_ready()) return;
     if (context.session.media_mode() == SessionMediaMode::P2p) {
       StartP2p(generation);
+      ApplyEarlyP2pOffer(generation);
     } else {
+      early_p2p_offer = Json{};
       PublishSfu(generation);
     }
   }
@@ -196,6 +201,8 @@ struct MediaOrchestrator::Impl {
       media_session->Shutdown();
       media_session.reset();
     }
+    ++p2p_epoch;
+    ++publish_epoch;
     p2p_session.clear();
     p2p_peer.clear();
     p2p_offerer = false;
@@ -207,6 +214,7 @@ struct MediaOrchestrator::Impl {
     pending_sfu_room_mode = Json::object();
     media_start_pending = true;
     if (!preserve_pending_offer) {
+      early_p2p_offer = Json{};
       early_sfu_offer_id.clear();
       early_sfu_offer = Json{};
     }
@@ -901,6 +909,159 @@ struct MediaOrchestrator::Impl {
     context.events.EmitResponse(command.id, command.method, true, 0, {}, data);
   }
 
+  void CancelSfuSwitch() {
+    pending_sfu_request_id.clear();
+    pending_sfu_room_mode = Json::object();
+    context.signaling.Post([this] { media_mode_timer.cancel(); });
+  }
+
+  bool ActivateP2p(const Json& view, std::uint64_t generation, bool resumed) {
+    const Json allocation = view.value("p2p", Json{});
+    if (!allocation.is_object()) return false;
+    const auto session = allocation.value("session", std::string());
+    const auto peer = allocation.value("peer", std::string());
+    const auto role = allocation.value("role", std::string());
+    if (session.empty() || peer.empty() || (role != "offerer" && role != "answerer"))
+      return false;
+    const bool offerer = role == "offerer";
+    const bool video = view.value("p2p_video", false);
+    const bool same = session == p2p_session && peer == p2p_peer &&
+                      offerer == p2p_offerer && video == p2p_video_allowed;
+    if (!context.session.SetMediaMode(generation, SessionMediaMode::P2p)) return false;
+    CancelSfuSwitch();
+    if (same && media_session) {
+      if (!resumed) return true;
+      const auto status = media_session->status();
+      if (status.p2p_connected) {
+        context.signaling.Notify("p2p.state", Json{{"session", session}, {"state", "connected"}});
+        return true;
+      }
+      // Only the assigned offerer can renegotiate. Report a broken answerer
+      // to the room arbiter instead of inventing a new session locally.
+      if (!offerer) {
+        if (status.p2p_state == "failed" || status.p2p_state == "closed" ||
+            status.p2p_state == "disconnected") {
+          context.signaling.Notify("p2p.state", Json{{"session", session}, {"state", "failed"}});
+        }
+        return true;
+      }
+    }
+    if (!p2p_session.empty()) CloseP2p(generation);
+    p2p_session = session;
+    p2p_peer = peer;
+    p2p_offerer = offerer;
+    p2p_video_allowed = video;
+    if (media_session) {
+      media_session->SetP2pPeerUid(peer);
+      StartP2p(generation);
+    }
+    return true;
+  }
+
+  // A resume snapshot or a terminal close is authoritative. There is no
+  // room.mediaMode request to ACK, and an empty room has no receive offer.
+  void RestoreSfu(std::uint64_t generation, bool has_peers) {
+    if (!context.session.SetMediaMode(generation, SessionMediaMode::Sfu)) return;
+    CancelSfuSwitch();
+    if (!p2p_session.empty()) CloseP2p(generation);
+    if (!media_session) return;
+    const auto status = media_session->status();
+    const auto broken = [](const std::string& state) {
+      return state == "failed" || state == "closed" || state == "disconnected";
+    };
+    const bool restart_send = broken(status.sfu_send_state);
+    if (restart_send || !status.sfu_send_ready || !sfu_publish_ready) {
+      PublishSfu(generation, restart_send);
+    }
+    if (has_peers && (!status.sfu_recv_ready || !sfu_subscribe_ready ||
+                      broken(status.sfu_recv_state))) {
+      // The server owns receive offers. A restart schedules a fresh offer
+      // when consumer slots exist, including those created while offline.
+      context.signaling.Request("sfu.restartIce", Json{{"pc", "recv"}},
+          [this, generation](Json result) {
+            if (!context.session.IsCurrent(generation) ||
+                context.session.media_mode() != SessionMediaMode::Sfu) return;
+            if (!result.value("ok", false)) {
+              EmitMediaError(ResponseCode(result), "恢复 SFU 订阅失败", ResponseMessage(result));
+            }
+          });
+    }
+  }
+
+  // A grant and a working microphone are separate facts. Never advertise an
+  // open microphone if the backend is absent or applying the grant failed.
+  bool ApplyFloorMute(bool granted) {
+    ++mute_generation;
+    if (!media_session) return false;
+    webrtc_media::MediaError error;
+    if (!media_session->SetMuted(!granted, &error)) {
+      LOG_WARN("floor mute failed granted={} error={}", granted, error.message);
+      EmitMediaError(error.code, "同步发言权和麦克风状态失败", error.message);
+      return false;
+    }
+    return granted;
+  }
+
+  bool HasLocalFloor(const Json& floor) const {
+    std::lock_guard<std::mutex> lock(config_mutex);
+    return !local_uid.empty() && floor.is_object() && floor.contains("holder") &&
+           floor["holder"] == local_uid;
+  }
+
+  void ReconcileAfterResume(Json& view, std::uint64_t generation, std::int64_t server_time_ms) {
+    const auto policy = view.at("room").value("policy", Json::object());
+    const auto talk = policy.value("talk_mode", std::string());
+    if (talk == "ptt" || talk == "moderated") {
+      auto& floor = view["floor"];
+      if (!floor.is_object()) floor = Json::object();
+      // Use the server clock: the local PC can be ahead of the floor timer.
+      if (server_time_ms > 0 && floor.contains("expires_at") &&
+          floor["expires_at"].is_number_integer()) {
+        const auto expires = floor["expires_at"].get<std::int64_t>();
+        if (expires <= server_time_ms) {
+          floor["holder"] = nullptr;
+          floor.erase("expires_at");
+          floor["expires_in_ms"] = 0;
+        } else {
+          floor["expires_in_ms"] = expires - server_time_ms;
+        }
+      }
+      const bool granted = HasLocalFloor(floor);
+      floor["self"] = granted;
+      floor["local_muted"] = !ApplyFloorMute(granted);
+      LOG_INFO("resume floor mode={} granted={} muted={}", talk, granted,
+               floor["local_muted"].get<bool>());
+    }
+    const auto mode = view.value("media_mode", std::string());
+    LOG_INFO("resume media generation={} previous={} target={} session={}", generation,
+             SessionStateMachine::MediaModeName(context.session.media_mode()), mode, p2p_session);
+    if (mode == "p2p") {
+      ActivateP2p(view, generation, true);
+      ApplyEarlyP2pOffer(generation);
+    } else if (mode == "sfu") {
+      early_p2p_offer = Json{};
+      RestoreSfu(generation, !view.value("peers", Json::array()).empty());
+    }
+  }
+
+  bool HandleP2pClose(const std::string& session, std::uint64_t generation) {
+    if (!context.session.IsCurrent(generation) || session.empty() ||
+        session != p2p_session) {
+      LOG_INFO("ignore stale p2p.close session={} current={}", session, p2p_session);
+      return false;
+    }
+    if (context.session.snapshot().force_p2p) return true;
+    if (!pending_sfu_request_id.empty()) {
+      // Keep the in-flight publish/subscribe handshake and its single ACK.
+      CloseP2p(generation);
+      return true;
+    }
+    RestoreSfu(generation, false);
+    context.events.EmitNotification("room.mediaMode",
+        Json{{"mode", "sfu"}, {"reason", "peer_left"}});
+    return true;
+  }
+
   void HandleMediaModeRequest(const std::string& request_id, const Json& data,
                               std::uint64_t generation) {
     context.post_to_worker([this, request_id, data, generation] {
@@ -914,30 +1075,10 @@ struct MediaOrchestrator::Impl {
         return;
       }
       if (mode == "p2p") {
-        const Json allocation = data.value("p2p", Json::object());
-        if (!allocation.is_object() || allocation.empty()) {
-          context.signaling.Send(
-              signaling::Failure(request_id, 400, "缺少 P2P 分配"));
+        if (!ActivateP2p(data, generation, false)) {
+          context.signaling.Send(signaling::Failure(request_id, 400, "P2P 分配无效"));
           return;
         }
-        pending_sfu_request_id.clear();
-        pending_sfu_room_mode = Json::object();
-        sfu_publish_ready = false;
-        sfu_subscribe_ready = false;
-        context.signaling.Post([this] { media_mode_timer.cancel(); });
-        p2p_session = allocation.value("session", std::string());
-        p2p_peer = allocation.value("peer", std::string());
-        p2p_offerer =
-            allocation.value("role", std::string()) == "offerer";
-        p2p_video_allowed = data.value("p2p_video", false);
-        if (media_session) media_session->SetP2pPeerUid(p2p_peer);
-        if (!context.session.SetMediaMode(generation,
-                                          SessionMediaMode::P2p)) {
-          context.signaling.Send(
-              signaling::Failure(request_id, 409, "会话已失效"));
-          return;
-        }
-        StartP2p(generation);
         Json mode_data = data;
         mode_data["mode"] = "p2p";
         context.events.EmitNotification("room.mediaMode", mode_data);
@@ -1036,36 +1177,27 @@ struct MediaOrchestrator::Impl {
     if (method == "floor.state" || method == "floor.revoked") {
       context.post_to_worker([this, method, data, generation] {
         if (!context.session.IsCurrent(generation)) return;
-        std::string self_uid;
-        {
-          std::lock_guard<std::mutex> lock(config_mutex);
-          self_uid = local_uid;
-        }
-        std::string holder;
-        if (method == "floor.state" && data.contains("holder") &&
-            !data["holder"].is_null()) {
-          holder = data.value("holder", std::string());
-        }
-        const bool open =
-            method == "floor.state" && !self_uid.empty() &&
-            holder == self_uid;
-        if (media_session != nullptr) {
-          webrtc_media::MediaError error;
-          if (!media_session->SetMuted(!open, &error)) {
-            LOG_WARN("floor local mute failed open={} error={}", open,
-                     error.message);
-          }
-        }
+        const bool granted = method == "floor.state" && HasLocalFloor(data);
+        const bool open = ApplyFloorMute(granted);
+        context.events.EmitNotification(method, data);
         context.events.EmitNotification(
             "floor.local",
-            Json{{"open", open},
+            Json{{"open", open}, {"self", granted},
                  {"reason", data.value("reason", std::string())}});
       });
-      return false;
+      return true;
     }
     if (method == "p2p.offer") {
-      context.post_to_worker([this, data, generation] {
+      const auto phase = context.session.snapshot().phase;
+      const bool early = phase == SessionPhase::JoiningRoom ||
+                         phase == SessionPhase::Reconnecting;
+      context.post_to_worker([this, data, generation, early] {
         if (!context.session.IsCurrent(generation)) return;
+        if (early) {
+          // Never infer membership from SDP. Wait for the authoritative allocation.
+          early_p2p_offer = data;
+          return;
+        }
         ApplyP2pOffer(data.value("session", std::string()),
                       data.value("from", std::string()),
                       data.value("sdp", std::string()), generation);
@@ -1075,6 +1207,7 @@ struct MediaOrchestrator::Impl {
     if (method == "p2p.answer") {
       context.post_to_worker([this, data, generation] {
         if (!context.session.IsCurrent(generation)) return;
+        if (p2p_peer.empty() || data.value("from", "") != p2p_peer) return;
         ApplyP2pAnswer(data.value("session", std::string()),
                        data.value("sdp", std::string()), generation);
       });
@@ -1083,16 +1216,11 @@ struct MediaOrchestrator::Impl {
     if (method == "p2p.candidate") {
       context.post_to_worker([this, data, generation] {
         if (!context.session.IsCurrent(generation)) return;
+        if (p2p_peer.empty() || data.value("from", "") != p2p_peer) return;
         ApplyP2pCandidate(data.value("session", std::string()),
                           data.value("candidate", std::string()),
                           data.value("sdp_mid", std::string("0")),
                           data.value("sdp_mline_index", 0), generation);
-      });
-      return true;
-    }
-    if (method == "p2p.close") {
-      context.post_to_worker([this, generation] {
-        CloseP2p(generation);
       });
       return true;
     }
@@ -1149,8 +1277,9 @@ struct MediaOrchestrator::Impl {
                         std::uint64_t generation) {
     if (!context.session.IsCurrent(generation)) return;
     Json data = input;
-    if (method == "p2p.candidate") {
-      if (p2p_session.empty()) return;
+    if (method == "ice.candidate") {
+      if (data.value("pc", "") != "p2p" || p2p_session.empty() ||
+          data.value("candidate", "").empty()) return;
       Json candidate = data;
       candidate.erase("pc");
       candidate["session"] = p2p_session;
@@ -1426,15 +1555,15 @@ struct MediaOrchestrator::Impl {
              offer.source, offer.audio_mid, offer.camera_mid,
              offer.screen_mid, offer.sdp.size(), ice_restart);
     context.signaling.Request(
-        "sfu.publish", request, [this, generation](Json result) {
+        "sfu.publish", request, [this, generation, epoch = ++publish_epoch](Json result) {
           if (!context.session.IsCurrent(generation)) return;
           if (!result.value("ok", false)) {
             const int code = ResponseCode(result);
             const std::string message = ResponseMessage(result);
             LOG_ERR("sfu publish rejected code={} message={}", code,
                     message);
-            context.post_to_worker([this, generation, code, message] {
-              if (!context.session.IsCurrent(generation)) return;
+            context.post_to_worker([this, generation, epoch, code, message] {
+              if (epoch != publish_epoch || !context.session.IsCurrent(generation)) return;
               if (!pending_sfu_request_id.empty()) {
                 FailPendingSfuSwitch(code, message, generation);
               } else {
@@ -1445,8 +1574,8 @@ struct MediaOrchestrator::Impl {
           }
           const std::string answer = result.value("data", Json::object())
                                          .value("sdp", std::string());
-          context.post_to_worker([this, generation, answer] {
-            if (!context.session.IsCurrent(generation)) return;
+          context.post_to_worker([this, generation, epoch, answer] {
+            if (epoch != publish_epoch || !context.session.IsCurrent(generation)) return;
             ApplySfuAnswer(answer, generation);
           });
         });
@@ -1565,23 +1694,27 @@ struct MediaOrchestrator::Impl {
              {"role", "offerer"}});
   }
 
+  void ApplyEarlyP2pOffer(std::uint64_t generation) {
+    if (!early_p2p_offer.is_object()) return;
+    auto offer = std::exchange(early_p2p_offer, Json{});
+    ApplyP2pOffer(offer.value("session", ""), offer.value("from", ""),
+                  offer.value("sdp", ""), generation);
+  }
+
   void ApplyP2pOffer(const std::string& session, const std::string& from,
                      const std::string& sdp, std::uint64_t generation) {
     if (!context.session.IsCurrent(generation) || session.empty() ||
         from.empty() || sdp.empty()) {
       return;
     }
+    if (session != p2p_session || from != p2p_peer || p2p_offerer ||
+        !media_session) return;
     LOG_INFO("p2p offer received session={} from={} sdp_bytes={}", session,
              from, sdp.size());
-    if (p2p_session.empty()) {
-      p2p_session = session;
-      p2p_peer = from;
-      p2p_offerer = false;
-      context.session.SetMediaMode(generation, SessionMediaMode::P2p);
-    }
-    if (session != p2p_session || !media_session) return;
-    p2p_peer = from;
-    p2p_offerer = false;
+    // Close synchronously before advancing the epoch so queued callbacks from
+    // the replaced PeerConnection cannot be attributed to its successor.
+    media_session->CloseP2p();
+    ++p2p_epoch;
     std::string answer;
     webrtc_media::MediaError error;
     if (!media_session->CreateP2pAnswer(sdp, p2p_video_allowed, &answer,
@@ -1638,14 +1771,18 @@ struct MediaOrchestrator::Impl {
   void CloseP2p(std::uint64_t generation) {
     if (!context.session.IsCurrent(generation)) return;
     if (media_session) media_session->CloseP2p();
+    ++p2p_epoch;
     p2p_session.clear();
     p2p_peer.clear();
     p2p_offerer = false;
+    p2p_video_allowed = false;
     if (sfu_paused) {
       sfu_paused = false;
       if (media_session) {
         webrtc_media::MediaError error;
-        media_session->SetSfuPaused(false, &error);
+        if (!media_session->SetSfuPaused(false, &error)) {
+          EmitMediaError(error.code, "恢复 SFU 音频失败", error.message);
+        }
       }
     }
   }
@@ -1662,21 +1799,10 @@ struct MediaOrchestrator::Impl {
 
     const std::string request_id = pending_sfu_request_id;
     const Json room_mode = pending_sfu_room_mode;
-    pending_sfu_request_id.clear();
-    pending_sfu_room_mode = Json::object();
-    sfu_publish_ready = false;
-    sfu_subscribe_ready = false;
-    context.signaling.Post([this] { media_mode_timer.cancel(); });
+    // Keep both negotiated directions ready across a signaling-only reconnect.
+    CancelSfuSwitch();
 
-    if (media_session) media_session->CloseP2p();
-    p2p_session.clear();
-    p2p_peer.clear();
-    p2p_offerer = false;
-    sfu_paused = false;
-    webrtc_media::MediaError error;
-    if (media_session && !media_session->SetSfuPaused(false, &error)) {
-      EmitMediaError(error.code, "恢复 SFU 音频失败", error.message);
-    }
+    CloseP2p(generation);
     if (!context.session.SetMediaMode(generation, SessionMediaMode::Sfu)) {
       return;
     }
@@ -1692,11 +1818,9 @@ struct MediaOrchestrator::Impl {
     if (!context.session.IsCurrent(generation)) return;
     if (pending_sfu_request_id.empty()) return;
     const std::string request_id = pending_sfu_request_id;
-    pending_sfu_request_id.clear();
-    pending_sfu_room_mode = Json::object();
+    CancelSfuSwitch();
     sfu_publish_ready = false;
     sfu_subscribe_ready = false;
-    context.signaling.Post([this] { media_mode_timer.cancel(); });
 
     if (!p2p_session.empty()) {
       sfu_paused = true;
@@ -1752,6 +1876,8 @@ struct MediaOrchestrator::Impl {
   bool camera_toggle_pending = false;
   bool screen_toggle_pending = false;
   int camera_device_index = -1;
+  std::atomic<std::uint64_t> p2p_epoch{0};
+  std::uint64_t publish_epoch = 0;
   std::string p2p_session;
   std::string p2p_peer;
   bool p2p_offerer = false;
@@ -1760,6 +1886,7 @@ struct MediaOrchestrator::Impl {
   bool sfu_publish_ready = false;
   bool sfu_subscribe_ready = false;
   bool media_start_pending = true;
+  Json early_p2p_offer;
   std::string early_sfu_offer_id;
   Json early_sfu_offer;
   std::string pending_sfu_request_id;
@@ -1868,6 +1995,15 @@ void MediaOrchestrator::HandleScreenResolution(const EngineCommand& command) {
 
 void MediaOrchestrator::HandleStats(const EngineCommand& command) {
   impl_->HandleStats(command);
+}
+
+void MediaOrchestrator::ReconcileAfterResume(Json& view, std::uint64_t generation,
+                                             std::int64_t server_time_ms) {
+  impl_->ReconcileAfterResume(view, generation, server_time_ms);
+}
+
+bool MediaOrchestrator::HandleP2pClose(const std::string& session, std::uint64_t generation) {
+  return impl_->HandleP2pClose(session, generation);
 }
 
 void MediaOrchestrator::HandleMediaModeRequest(

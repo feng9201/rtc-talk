@@ -65,6 +65,10 @@ class MediaOrchestrator final {
   void HandleStats(const EngineCommand& command);
   void HandleScreenResolution(const EngineCommand& command);
 
+  // Run on the engine worker, in order with other media operations.
+  void ReconcileAfterResume(signaling::Json& view, std::uint64_t generation,
+                            std::int64_t server_time_ms);
+  bool HandleP2pClose(const std::string& session, std::uint64_t generation);
   void HandleMediaModeRequest(const std::string& request_id,
                               const signaling::Json& data,
                               std::uint64_t generation);

@@ -78,9 +78,9 @@ int main(int argc, char** argv) {
       requested_p2p = request["data"]["policy"]["media_mode"] == "p2p";
       const int test_case = scenario.load();
       const bool p2p_room = test_case == 1 || test_case == 3 ||
-                            (test_case >= 5 && test_case <= 8);
+                            (test_case >= 5 && test_case <= 8) || test_case == 10;
       Json joined = {{"media_mode", p2p_room ? "p2p" : "sfu"}};
-      if (test_case == 1 || test_case == 5 || test_case == 6 || test_case == 8) {
+      if (test_case == 1 || test_case == 5 || test_case == 6 || test_case == 8 || test_case == 10) {
         joined["p2p"] = {{"session", "test-p2p"}, {"peer", "B"}, {"role", "answerer"}};
       }
       if (test_case == 9) {
@@ -100,6 +100,11 @@ int main(int argc, char** argv) {
           send(handle, {{"v", 1}, {"type", "ntf"}, {"method", "session.resumed"},
               {"data", {{"room", {{"room", {{"room_id", "test"}}},
                                    {"media_mode", "p2p"}}}}}});
+        });
+      } else if (test_case == 10) {
+        server.set_timer(150, [&, handle](const websocketpp::lib::error_code& error) {
+          if (!error) send(handle, {{"v", 1}, {"type", "ntf"}, {"method", "p2p.close"},
+                                    {"data", {{"session", "test-p2p"}}}});
         });
       } else if (test_case == 5 || test_case == 6) {
         server.set_timer(150, [&, handle, test_case](const websocketpp::lib::error_code& error) {
@@ -123,7 +128,7 @@ int main(int argc, char** argv) {
   });
   server.start_accept();
   std::thread listener([&] { server.run(); });
-  for (int test_case = 0; test_case < 10; ++test_case) {
+  for (int test_case = 0; test_case < 11; ++test_case) {
     scenario = test_case;
     leaves = 0;
     client_gateway::CAbiEngineClient client;
@@ -145,7 +150,8 @@ int main(int argc, char** argv) {
     bool rejected = false;
     bool reconnect_scheduled = false;
     const bool expect_rejection = test_case == 4 || test_case == 5 ||
-                                  test_case == 6 || test_case == 8 || test_case == 9;
+                                  test_case == 6 || test_case == 8 || test_case == 9 ||
+                                  test_case == 10;
     QObject::connect(&client, &application::EngineClient::ErrorOccurred,
         &loop, [&](const domain::AppError& error) {
           if (error.code == 409 && error.message.find("强制 P2P") != std::string::npos) {

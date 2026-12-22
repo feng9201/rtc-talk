@@ -16,6 +16,11 @@ std::uint64_t SessionStateMachine::BeginConnect(std::uint64_t command_id,
   return state_.generation;
 }
 
+bool SessionStateMachine::JoinPending(std::uint64_t generation) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return generation == state_.generation && pending_join_command_ != 0;
+}
+
 std::uint64_t SessionStateMachine::TakeJoinCommand(std::uint64_t generation) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (generation == 0 || generation != state_.generation) return 0;
@@ -97,14 +102,17 @@ bool SessionStateMachine::MarkResumed(std::uint64_t generation) {
   return true;
 }
 
-bool SessionStateMachine::SetMediaEnabled(std::uint64_t generation,
-                                          bool enabled) {
+bool SessionStateMachine::CompleteJoin(std::uint64_t generation,
+                                       bool media_enabled,
+                                       std::uint64_t& command_id) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (generation != state_.generation ||
       state_.phase != SessionPhase::Joined) {
     return false;
   }
-  state_.media_enabled = enabled;
+  state_.media_enabled = media_enabled;
+  command_id = pending_join_command_;
+  pending_join_command_ = 0;
   return true;
 }
 

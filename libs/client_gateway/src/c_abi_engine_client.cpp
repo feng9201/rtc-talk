@@ -353,7 +353,8 @@ void CAbiEngineClient::ApplyJoinData(const QJsonObject& data,
   ApplyPolicy(policy, &snapshot_.policy);
   snapshot_.talk_mode = snapshot_.policy.talk_mode;
   if (snapshot_.talk_mode != domain::TalkMode::Free) {
-    snapshot_.mic_muted = true;
+    snapshot_.mic_muted = !preserve_media ||
+        floor.value(QStringLiteral("local_muted")).toBool(true);
   }
   snapshot_.floor.holder_uid =
       floor.value(QStringLiteral("holder")).toString().toStdString();
@@ -373,7 +374,8 @@ void CAbiEngineClient::ApplyJoinData(const QJsonObject& data,
                QDateTime::currentMSecsSinceEpoch());
   }
   snapshot_.floor.deadline_epoch_ms =
-      floor.value(QStringLiteral("expires_at")).isDouble()
+      !floor.contains(QStringLiteral("local_muted")) &&
+              floor.value(QStringLiteral("expires_at")).isDouble()
           ? static_cast<qint64>(
                 floor.value(QStringLiteral("expires_at")).toDouble())
           : (snapshot_.floor.expires_in_ms > 0
@@ -536,9 +538,9 @@ void CAbiEngineClient::ApplyRoomNotification(const QString& method,
         data.value(QStringLiteral("self")).toBool(
             snapshot_.floor.holder_uid == snapshot_.self_uid);
   } else if (method == QStringLiteral("floor.local")) {
-    snapshot_.floor.self_has_floor =
-        data.value(QStringLiteral("open")).toBool(false);
-    snapshot_.mic_muted = !snapshot_.floor.self_has_floor;
+    const bool open = data.value(QStringLiteral("open")).toBool(false);
+    snapshot_.floor.self_has_floor = data.value(QStringLiteral("self")).toBool(open);
+    snapshot_.mic_muted = !open;
   } else if (method == QStringLiteral("floor.revoked")) {
     snapshot_.floor.self_has_floor = false;
     snapshot_.floor.holder_uid.clear();
@@ -593,6 +595,18 @@ void CAbiEngineClient::ApplyRoomNotification(const QString& method,
     snapshot_ = {};
     emit SnapshotChanged(snapshot_);
     emit Left();
+    const QString reason = data.value(QStringLiteral("reason")).toString();
+    if (reason == QStringLiteral("membership_lost") ||
+        reason == QStringLiteral("rejoin_failed")) {
+      domain::AppError error;
+      error.domain = domain::ErrorDomain::Session;
+      error.code = 409;
+      error.operation = "session.resume";
+      error.message = reason == QStringLiteral("membership_lost")
+                          ? "已不在原房间，请重新入房"
+                          : "重新入房失败：" + data.value(QStringLiteral("message")).toString().toStdString();
+      emit ErrorOccurred(error);
+    }
     return;
   } else if (method == QStringLiteral("session.closed")) {
     if (data.value(QStringLiteral("reason")).toString() ==
@@ -1004,6 +1018,10 @@ void CAbiEngineClient::HandleEvent(const QString& method,
       error.message =
           data.value(QStringLiteral("message")).toString().toStdString();
       emit ErrorOccurred(error);
+    } else if (method == QStringLiteral("session.heartbeatDelayed")) {
+      emit Notice(QStringLiteral("网络异常，正在确认信令连接"), QStringLiteral("warn"));
+    } else if (method == QStringLiteral("session.heartbeatRestored")) {
+      emit Notice(QStringLiteral("信令连接已恢复"), QStringLiteral("ok"));
     } else if (method == QStringLiteral("session.ready")) {
       emit Notice(QStringLiteral("信令连接已就绪"), QStringLiteral("ok"));
     } else if (method == QStringLiteral("session.reconnecting")) {
@@ -1011,15 +1029,29 @@ void CAbiEngineClient::HandleEvent(const QString& method,
           event.value(QStringLiteral("data")).toObject();
       snapshot_.connection = domain::ConnectionPhase::Reconnecting;
       emit Notice(
-          QStringLiteral("信令断开，%1 秒后重连（第 %2 次）")
+          data.value(QStringLiteral("waiting_expiry")).toBool()
+              ? QStringLiteral("信令断开，会话恢复时间不足")
+              : QStringLiteral("信令断开，%1 秒后重连（第 %2 次）")
               .arg(data.value(QStringLiteral("delay_seconds")).toInt())
               .arg(data.value(QStringLiteral("attempt")).toInt()),
           QStringLiteral("warn"));
       emit SnapshotChanged(snapshot_);
     } else if (method == QStringLiteral("session.resumed") ||
                method == QStringLiteral("session.rejoined")) {
-      ApplyJoinData(event.value(QStringLiteral("data")).toObject(), true);
-      emit Notice(QStringLiteral("会话已恢复"), QStringLiteral("ok"));
+      const bool resumed = method == QStringLiteral("session.resumed");
+      if (!resumed) {
+        // A new room.join starts muted, with camera and sharing disabled.
+        domain::SessionSnapshot fresh;
+        fresh.self_uid = snapshot_.self_uid;
+        fresh.self_display_name = snapshot_.self_display_name;
+        fresh.room_id = snapshot_.room_id;
+        fresh.devices = snapshot_.devices;
+        fresh.audio_source = snapshot_.audio_source;
+        snapshot_ = std::move(fresh);
+      }
+      ApplyJoinData(event.value(QStringLiteral("data")).toObject(), resumed);
+      emit Notice(resumed ? QStringLiteral("会话已恢复") : QStringLiteral("已重新进入房间"),
+                  QStringLiteral("ok"));
     } else if (method == QStringLiteral("session.iceRefreshed")) {
       emit Notice(QStringLiteral("TURN 凭证已刷新"), QStringLiteral("ok"));
     } else if (method == QStringLiteral("diagnostics.log_path")) {

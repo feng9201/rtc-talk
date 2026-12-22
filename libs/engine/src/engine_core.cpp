@@ -8,6 +8,9 @@
 #include <utility>
 
 namespace rtcwin::engine {
+namespace {
+constexpr std::size_t kMaxPendingCommands = 256;
+}  // namespace
 
 EngineCore::EngineCore(const rtcwin_options& options, std::string config_json)
     : options_(options),
@@ -15,12 +18,12 @@ EngineCore::EngineCore(const rtcwin_options& options, std::string config_json)
       config_json_(std::move(config_json)),
       media_({options_, signaling_transport_, session_state_, events_,
               [this](std::function<void()> task) {
-                PostToWorker(std::move(task));
+                PostToWorker(std::move(task), TaskKind::Media);
               }}),
       session_controller_(
           {signaling_transport_, session_state_, media_, events_,
            [this](std::function<void()> task) {
-             PostToWorker(std::move(task));
+             PostToWorker(std::move(task), TaskKind::Session);
            }}) {
   InitializeEngineLogging();
   LOG_INFO("engine starting version={} log={}", RTC_TALK_WIN_VERSION, EngineLogPath());
@@ -45,8 +48,6 @@ EngineCore::~EngineCore() {
 }
 
 uint64_t EngineCore::Submit(std::string method, std::string json) {
-  //最大队列数，超过时会直接返回
-  constexpr std::size_t kMaxPendingCommands = 256;
   const uint64_t id = next_id_.fetch_add(1);
   Command command;
   command.id = id;
@@ -67,11 +68,13 @@ uint64_t EngineCore::Submit(std::string method, std::string json) {
   return id;
 }
 
-void EngineCore::PostToWorker(std::function<void()> task) {
+void EngineCore::PostToWorker(std::function<void()> task, TaskKind kind) {
   if (!task) return;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (stopping_ || commands_.size() >= 256) return;
+    // Session completion and teardown must run even when media fills the queue.
+    if (stopping_ || (kind == TaskKind::Media &&
+                      commands_.size() >= kMaxPendingCommands)) return;
     commands_.push_back(Command{0, {}, {}, {}, std::move(task)});
   }
   cv_.notify_one();

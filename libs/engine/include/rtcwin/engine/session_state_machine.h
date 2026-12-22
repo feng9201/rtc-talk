@@ -37,6 +37,7 @@ class SessionStateMachine final {
  public:
   std::uint64_t BeginConnect(std::uint64_t command_id = 0,
                             bool force_p2p = false);
+  bool JoinPending(std::uint64_t generation) const;
   std::uint64_t TakeJoinCommand(std::uint64_t generation);
   bool IsCurrent(std::uint64_t generation) const;
   bool IsGeneration(std::uint64_t generation) const;
@@ -47,7 +48,8 @@ class SessionStateMachine final {
                   bool media_enabled);
   bool MarkReconnecting(std::uint64_t generation);
   bool MarkResumed(std::uint64_t generation);
-  bool SetMediaEnabled(std::uint64_t generation, bool enabled);
+  bool CompleteJoin(std::uint64_t generation, bool media_enabled,
+                    std::uint64_t& command_id);
   bool SetMediaMode(std::uint64_t generation, SessionMediaMode mode);
   bool MarkLeaving(std::uint64_t generation);
   bool MarkFailed(std::uint64_t generation);
