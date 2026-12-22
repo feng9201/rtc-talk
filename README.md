@@ -1,6 +1,13 @@
 # rtc-talk-win
 
+[会话与媒体恢复 Review](rtc-talk-docs/wiki/win/session-review-2026-12-22.md) 记录三阶段修复和真机验收清单。Debug、Release 各 22/22 通过，已有 1.0.0.13 安装包尚未包含本次修复。
+
 Windows x64 生产级 RTC 桌面客户端，面向实时对讲、多人音视频会议和屏幕共享场景。
+
+更新日期：2026-12-22。当前分支 `rtc-talk-win`，版本 **1.0.0.13**；
+本文对照 `8d4a14e`（会话恢复与媒体切换）、`20ad58b`（共享文档接入）、`47a1ce0`（帧率/码率）、
+`7f3fc01`（muxPlayer SDK）及 `ef83bd0`（强制 P2P/编码缓存治理）更新。
+最新跨端交接入口：[rtc-talk-docs](rtc-talk-docs/README.md)。
 
 本工程不是 `client-win` demo 的换皮版本，也不复用 demo 的耦合类结构。
 `client-win` 只作为协议、行为和功能样本；产品代码在本工程重新划分领域、
@@ -38,11 +45,21 @@ Windows x64 生产级 RTC 桌面客户端，面向实时对讲、多人音视频
 | M4 设备选择、热插拔回退、屏幕/窗口源 | 已完成 |
 | M5 重连、resume、ICE refresh/restart | 已完成 |
 | M6 RTCStats、状态页和脱敏诊断包 | 已完成 |
-| 多人 SFU 视频稳定性修复 | 已完成 |
+| 多人 SFU 视频与模式切换 | 已有修复及回归，完整弱网/长稳验收待完成 |
+| 强制 P2P 与实际模式展示 | SFU 分配/切换不兼容时退出并报错，标题标签显示实际模式 |
+| 摄像头编码帧率与视频码率 | 编码输入最高 15 fps，视频发送上限 2.4 Mbps，实际码率自适应 |
+| MF H.264 编码缓存治理 | 协商媒体类型前开启低延迟模式；本地编解码回归通过 |
+| muxPlayer 渲染 SDK | Debug/Release DLL、公共头文件及导入库已入库，完整源码本地忽略 |
+| server/rk/win 共享文档 | `rtc-talk-docs` Git 子模块已接入，Windows 文档已同步 |
 | M7 客户端 WSS、系统证书校验路径、Credential Manager | 已完成 |
 | M7 正式域名证书联调、正式认证刷新 | 暂停 |
 | S8 Inno Setup 安装包 | 已实现并验证本机安装/卸载；签名、完整升级回滚和干净机验收待完成 |
 | 30 分钟/2 小时长稳、强制 TURN 和完整弱网验收 | 未执行 |
+
+最近一次验证：Debug/Release 构建及 CTest 各 **22/22** 通过；
+`1.0.0.13` 安装包与 ZIP 的版本、依赖及文件哈希已核对。
+服务端同 UID 重入黑屏问题已由服务端修复，用户于 2026-12-08 确认验证通过；
+记录保留在 [共享 Wiki](rtc-talk-docs/wiki/win/wiki.md)，不再作为 Windows 待修复项。
 
 当前结论：
 
@@ -172,7 +189,9 @@ Windows x64 生产级 RTC 桌面客户端，面向实时对讲、多人音视频
 | `libs/muxplayer_adapter` | muxPlayer Surface 封装和 Raw I420 提交 |
 | `libs/ui` | P5 Qt Widgets 页面、控件、布局和视频网格 |
 | `libs/log_adapter` | log-cpp 的 C ABI 隔离适配器 |
+| `libs/crash_handler` | Breakpad 本地 dmp 捕获与 C ABI 隔离 |
 | `third_party/muxplayer_sdk` | muxPlayer DLL、导入库和公共头文件；源码在本地 `third_party/muxplayer` 保留并由 Git 忽略 |
+| `rtc-talk-docs` | server/rk/win 共用文档库，Git 子模块，独立提交历史 |
 
 详细模块边界见 [docs/architecture](docs/architecture/README.md)。
 
@@ -213,6 +232,8 @@ Prejoin
 ```
 
 - 摄像头和屏幕共享共用发布 PeerConnection，但使用独立视频 m-line。
+- 摄像头送入编码器前执行帧率适配，最高 15 fps；更低 sink 请求也会生效，多余帧直接跳过。
+- 摄像头/屏幕、P2P/SFU 的视频发送上限均为 2.4 Mbps；拥塞控制可选择更低码率。
 - 摄像头停止、屏幕共享停止和麦克风静音分别有独立发送状态。
 - 屏幕共享支持屏幕/窗口源切换。
 - 系统音使用 WASAPI loopback，可选择指定 render endpoint。
@@ -243,6 +264,9 @@ SFU recv PeerConnection / P2P PeerConnection
 - `sfu-recv`：所有远端消费者订阅。
 - `p2p`：1v1 超低延迟链路。
 - 第三人加入时先建立 SFU、确认可用，再关闭 P2P。
+- 自由 P2P 允许服务端按房间状态分配 P2P 或 SFU；SFU 模式使用服务器转发。
+- 强制 P2P 要求服务端返回兼容的 P2P 分配；入房、恢复或切换收到不兼容 SFU 时退出并报错。
+- 标题栏显示当前实际模式，选择“强制 P2P”不代表可以把实际 SFU 连接仅改标签为 P2P。
 - m-line 和 transceiver 由服务端 SDP 主导；客户端只做受控协商和轨道同步。
 
 ## 8. UI 与视频界面
@@ -273,6 +297,10 @@ UI 不在页面内解析信令 JSON，也不直接持有 WebRTC/采集对象。
 
 ## 10. 构建
 
+开发环境：Windows x64、Visual Studio 2022 C++ 工具链、CMake 3.24+、
+Qt 5.15.2 MSVC x64、vcpkg 和匹配的 libwebrtc SDK。
+首次克隆及共享文档拉取方式见 [共享文档子模块](#131-共享文档子模块)。
+
 可直接运行根目录脚本，无需预先设置环境变量：
 
 ```powershell
@@ -295,6 +323,7 @@ Release：
 ```powershell
 cmake --preset windows-x64
 cmake --build --preset windows-x64-release --parallel
+$env:PATH = "$env:QTDIR\bin;" + $env:PATH
 ctest --test-dir build/windows-x64 -C Release --output-on-failure
 ```
 
@@ -305,7 +334,12 @@ cmake --build --preset windows-x64-debug --parallel
 ctest --test-dir build/windows-x64 -C Debug --output-on-failure
 ```
 
-当前 CTest：`16/16`（包含 Breakpad 崩溃子进程、入房错误气泡、设备下拉框和采集分辨率设置验证）。
+最近一次 Debug/Release CTest 各 `22/22`，包含 Breakpad 崩溃子进程、入房错误气泡、
+设备下拉框、采集设置、强制 P2P 模式、提前到达的 SFU offer、摄像头帧率适配和编解码延迟回归。
+
+muxPlayer 的常规构建直接使用 `third_party/muxplayer_sdk`，不需要本地完整源码。
+SDK 刷新方式及 CRT/Qt/FFmpeg 兼容要求见 [SDK 说明](third_party/muxplayer_sdk/README.md)。
+历史 Git 提交仍可能含旧源码，本次未重写历史。
 
 采集分辨率：摄像头在入房前选择 720P、1080P 或设备最大支持尺寸，入房后锁定；
 桌面可选 1080P 或原始尺寸，共享期间锁定。详见 [采集分辨率设置](docs/capture-resolution.md)。
@@ -316,7 +350,9 @@ Inno Setup 安装包：运行 `.\build.bat -p`，产物为
 `dist\rtc-talk-win_Setup_<版本>_x64.exe`。需要安装 Inno Setup 6，可用 `ISCC`
 环境变量指定编译器完整路径。`Version.txt` 为统一版本源，从 `1.0.0.0` 起，
 仅 `-p` 递增第四位；普通构建不递增。安装后默认不开机自启动。
-首次验证安装包版本为 `1.0.0.1`。详细流程见 [安装打包说明](docs/installer.md)。
+最近生成的安装包为 `dist/rtc-talk-win_Setup_1.0.0.13_x64.exe`，
+便携包为 `dist/rtc-talk-win-20261208-153227.zip`；本机产物在 Git 忽略的 `dist/` 内。
+详细流程见 [安装打包说明](rtc-talk-docs/wiki/win/installer.md)。
 
 运行：
 
@@ -337,6 +373,7 @@ pwsh -File .\scripts\package.ps1
 - `rtcwin_engine.dll`
 - `rtcwin_crash_handler.dll`（Breakpad 本地崩溃捕获）
 - `rtcwin_log_adapter.dll`
+- `muxplayer_render.dll`（与当前配置匹配的渲染 SDK）
 - `log-cpp.dll`
 - Qt runtime 和平台插件
 - VC Runtime
@@ -373,6 +410,10 @@ Release 构建会生成主程序、Engine 和捕获 DLL 的 PDB，分析时保�
 - MediaSession SFU/P2P 冒烟。
 - Windows Credential Manager 和 JWT 过期处理。
 - WSS 未受信任证书拒绝路径。
+- 摄像头 30→15 fps 限帧、低帧率/分辨率请求、多 sink 和无 sink 跳过行为。
+- 1080P/15 fps、2.4 Mbps 本地 H.264 编解码；本次合成帧测试平均约 8.4 ms、无帧积压。
+
+本地编解码耗时不等于双机端到端延迟，最新码率调整后的实际画质仍需结合场景验收。
 
 生产发布前仍未完成：
 
@@ -384,11 +425,59 @@ Release 构建会生成主程序、Engine 和捕获 DLL 的 PDB，分析时保�
 
 ## 13. 文档索引
 
-共享文档库：[rtc-talk-docs](https://github.com/feng9201/rtc-talk-docs)，已作为本分支的 Git 子模块接入。
-检出工程后执行 `git submodule update --init --recursive`。
-Windows 最新状态见 [共享交接](rtc-talk-docs/handoff/win/handoff.md)、
-[计划方案](rtc-talk-docs/plan/win/README.md)及 [Wiki](rtc-talk-docs/wiki/win/wiki.md)。
-下列本地文件保留供历史追溯；跨端协作时维护共享文档，先推送文档库提交，再更新本分支子模块指针。
+### 13.1 共享文档子模块
+
+[`feng9201/rtc-talk-docs`](https://github.com/feng9201/rtc-talk-docs) 是 server、RK、Windows
+三端共用的独立文档仓库，以 Git 子模块接入本工程的 `rtc-talk-docs/`。
+`.gitmodules` 保存仓库地址，父仓库固定其提交版本；普通 `git pull` 不会自动切换子模块工作树。
+
+| 路径 | 用途 |
+| --- | --- |
+| [handoff/win/handoff.md](rtc-talk-docs/handoff/win/handoff.md) | Windows 最新进展、验证、待办与交接 |
+| [plan/win](rtc-talk-docs/plan/win/README.md) | Windows 长期计划、执行计划、需求与架构方案 |
+| [wiki/win/wiki.md](rtc-talk-docs/wiki/win/wiki.md) | Windows 问题记录、运行诊断与构建打包入口 |
+| `handoff/server`、`plan/server`、`wiki/server` | 服务端对应文档 |
+| `handoff/rk`、`plan/rk`、`wiki/rk` | RK 端对应文档 |
+
+首次克隆（包含子模块）：
+
+```powershell
+git clone --branch rtc-talk-win --recurse-submodules https://github.com/feng9201/rtc-talk.git rtc-talk-win
+cd rtc-talk-win
+```
+
+已有检出或更新父仓库后：
+
+```powershell
+git pull --ff-only
+git submodule update --init --recursive
+git submodule status
+```
+
+`submodule update` 检出父仓库固定的文档提交，可能处于 detached HEAD，这是正常状态。
+需要编辑共享文档时，先在子模块切换到 `main`（已有改动时先处理本地工作树），再同步。
+以下以更新 Windows 交接文档为例：
+
+```powershell
+git -C rtc-talk-docs switch main
+git -C rtc-talk-docs pull --ff-only
+# 编辑并检查对应端文档后
+git -C rtc-talk-docs add -- handoff/win/handoff.md
+git -C rtc-talk-docs commit -m "docs: 更新Windows交接"
+git -C rtc-talk-docs push origin main
+git add rtc-talk-docs
+git commit -m "docs: 更新共享文档子模块指针"
+git push origin rtc-talk-win
+```
+
+先推送文档仓库，再提交和推送父仓库指针，保证其他成员能拉取所引用的文档提交。
+各代码分支要显式更新自己的子模块指针；一端更新不会自动推进其他分支的文档版本。
+共享文档是跨端维护入口，源码仍保留在各端代码仓库；本机日志、安装包与 `build/` 临时产物不进入文档库。
+
+### 13.2 本地文档与历史参考
+
+下列本地文件保留供实现和历史追溯；涉及跨端协作的计划、交接和 Wiki 以共享库最新入口为准，
+历史交接中的提交号、测试数量与状态不能直接视作当前状态。
 
 - 需求和交付边界：[docs/requirements.md](docs/requirements.md)
 - 构建和测试：[docs/build-and-test.md](docs/build-and-test.md)
