@@ -49,6 +49,10 @@ app::ErrorCode RpcError(int code) {
 }
 
 app::ErrorCode TransportFailure(TransportClose close) {
+  if (close.close_code == 4003)
+    return app::ErrorCode::kForbidden;
+  if (close.close_code == 4001)
+    return app::ErrorCode::kUnauthorized;
   switch (close.error) {
     case TransportError::kUnauthorized:
       return app::ErrorCode::kUnauthorized;
@@ -186,6 +190,14 @@ bool TalkSessionPort::Start(const app::SessionAction& action) {
       return Open(*connect);
     }
     if (std::holds_alternative<app::CloseTransport>(action.payload)) {
+      if (preserve_session_ && retained_) {
+        Close();
+        return true;
+      }
+      if (detached_ && !transport_active_ && retained_) {
+        Finish(app::ErrorCode::kNone);
+        return true;
+      }
       CloseMedia();
       if (receiver_ && !receiver_->closed()) {
         waiting_media_close_ = true;
@@ -194,14 +206,36 @@ bool TalkSessionPort::Start(const app::SessionAction& action) {
       }
       return true;
     }
+    // A timed-out join may already have committed. Leave/bye would erase
+    // the only authoritative evidence before the next hello.
+    if (preserve_session_ &&
+        (std::holds_alternative<app::LeaveSessionRoom>(action.payload) ||
+         std::holds_alternative<app::SendBye>(action.payload))) {
+      Finish(app::ErrorCode::kNone);
+      return true;
+    }
     if (!ready_ || !transport_.is_open()) {
       Finish(app::ErrorCode::kNetwork);
       return true;
     }
     if (const auto* join = std::get_if<app::JoinRoom>(&action.payload)) {
-      members_.Begin(self_uid_, join->display);
+      if (resumed_room_ && !target_room_.empty() &&
+          target_room_ != join->room_id) {
+        Finish(app::ErrorCode::kForbidden);
+        return true;
+      }
+      target_room_ = join->room_id;
+      target_display_ = join->display;
+      if (!resumed_room_)
+        members_.Begin(self_uid_, join->display);
+      if (resumed_room_ && (retained_ || !receiver_))
+        return RestoreRoom(*join);
     }
     if (std::holds_alternative<app::JoinRoom>(action.payload) && receiver_) {
+      if (!receiver_->closed()) {
+        waiting_fresh_join_ = true;
+        return true;
+      }
       if (media_generation_ == std::numeric_limits<std::uint64_t>::max()) {
         Finish(app::ErrorCode::kInternal);
         return true;
@@ -218,9 +252,13 @@ bool TalkSessionPort::Start(const app::SessionAction& action) {
                    options_.video_receive.has_value(),
                    options_.control.action_timeout, options_.media_preference);
       }
+      auto output = *options_.audio_receive;
+      if (applied_gain_)
+        output.gain = *applied_gain_;
       initialize_job_ = receiver_->Initialize(
-          media_generation_, {*options_.audio_receive, ice_servers_,
-                              options_.video_receive, media_generation_});
+          media_generation_,
+          {output, ice_servers_, options_.video_receive, media_generation_,
+           options_.audio_capture, gate_});
       audio_status_ = {};
       consecutive_inspect_timeouts_ = 0;
       audio_status_.generation = media_generation_;
@@ -242,6 +280,9 @@ bool TalkSessionPort::Start(const app::SessionAction& action) {
     }
     if (!std::holds_alternative<app::JoinRoom>(action.payload)) {
       leaving_ = true;
+      applied_gain_.reset();
+      session_id_.clear();
+      confirmed_ = false;
       CloseMedia();
       if (receiver_ && !receiver_->closed()) {
         waiting_media_close_ = true;
@@ -263,6 +304,8 @@ bool TalkSessionPort::ContinueAction() {
   }
   if (const auto* join = std::get_if<app::JoinRoom>(&pending_->payload)) {
     leaving_ = false;
+    if (resumed_room_)
+      return RestoreRoom(*join);
     Json data{{"room_id", join->room_id},
               {"display", join->display},
               {"media",
@@ -272,6 +315,7 @@ bool TalkSessionPort::ContinueAction() {
       data["policy"] = {{"media_mode", std::string(app::MediaPreferenceName(
                                            options_.media_preference))}};
     }
+    join_sent_ = true;
     return Request("room.join", data);
   }
   if (const auto* leave =
@@ -359,7 +403,46 @@ void TalkSessionPort::TryAnswerOffer() {
                                   std::move(*tracks));
 }
 
+bool TalkSessionPort::RestoreRoom(const app::JoinRoom& join) {
+  auto view = std::move(*resumed_room_);
+  resumed_room_.reset();
+  const bool retained = retained_;
+  retained_ = false;
+  detached_ = false;
+  if (view.at("room").at("room_id") != join.room_id ||
+      !ValidateResponse({true, 0, std::move(view)})) {
+    Finish(validation_error_);
+    return true;
+  }
+  confirmed_ = true;
+  recovery_deadline_.reset();
+  if (auto_)
+    auto_->MembersChanged(members_.snapshot(), Clock::now());
+  Finish(app::ErrorCode::kNone);
+  if (receiver_ && !retained && media_mode() == app::MediaMode::kSfu) {
+    // A resumed room can have no active publishers. Request a new offer,
+    // but only impose a connectivity deadline on an established failed PC.
+    const auto generation = media_generation_;
+    const auto id = rpc_.Begin(
+        "sfu.restartIce", {{"pc", "recv"}},
+        [this, generation](RpcResult result) {
+          if (!result.ok && ready_ && media_ready_ &&
+              generation == media_generation_ && !leaving_ && !closing_)
+            Fail(RpcError(result.code));
+        },
+        Clock::now(), options_.control.action_timeout);
+    if (id.empty())
+      Fail(app::ErrorCode::kNetwork);
+  }
+  return true;
+}
+
 void TalkSessionPort::CloseMedia() noexcept {
+  retained_ = false;
+  waiting_fresh_join_ = false;
+  disconnected_since_.reset();
+  ice_deadline_.reset();
+  ++ice_attempt_;
   if (auto_) {
     try {
       auto_->Stop();
@@ -404,13 +487,82 @@ void TalkSessionPort::CloseMedia() noexcept {
   }
   offer_.reset();
   if (receiver_) {
+    if (!media_close_started_ && !receiver_->closed()) {
+      media_close_started_ = Clock::now();
+      media_close_slow_ = false;
+    }
     receiver_->Close();
   }
 }
 
+void TalkSessionPort::RestartReceiveIce() {
+  if (ice_deadline_ || !ready_ || !media_ready_ || leaving_ || closing_)
+    return;
+  const auto attempt = ++ice_attempt_;
+  const auto now = Clock::now();
+  ice_deadline_ = now + options_.control.action_timeout;
+  next_inspect_ = now + std::chrono::milliseconds(100);
+  const auto id = rpc_.Begin(
+      "sfu.restartIce", {{"pc", "recv"}},
+      [this, attempt](RpcResult result) {
+        if (attempt != ice_attempt_ || !ice_deadline_ || !ready_)
+          return;
+        if (!result.ok)
+          Fail(result.code == 401 || result.code == 403
+                   ? RpcError(result.code)
+                   : app::ErrorCode::kNetwork);
+      },
+      now, options_.control.action_timeout);
+  if (id.empty())
+    Fail(app::ErrorCode::kNetwork);
+}
+
+void TalkSessionPort::CheckMediaHealth(const media::ReceiveSnapshot& snapshot) {
+  if (!ready_ || !media_ready_ || !members_.ready() || leaving_ || closing_)
+    return;
+  if (media_mode() != app::MediaMode::kSfu || (auto_ && auto_->phase() != 0)) {
+    // The peer coordinator owns P2P failure and handover.
+    return;
+  }
+  const auto now = Clock::now();
+  if (snapshot.audio_tracks == 0 && snapshot.video.tracks.empty() &&
+      !snapshot.video.selected && members_.snapshot().members.size() <= 1) {
+    // A solo room can retain an idle transport without a remote producer.
+    disconnected_since_.reset();
+    ice_deadline_.reset();
+    return;
+  }
+  if (snapshot.error == media::ReceiveError::kNetwork) {
+    RestartReceiveIce();
+  } else if (snapshot.connected) {
+    disconnected_since_.reset();
+    ice_deadline_.reset();
+    ++ice_attempt_;
+  } else if (snapshot.disconnected && !ice_deadline_) {
+    if (!disconnected_since_)
+      disconnected_since_ = now;
+    if (now - *disconnected_since_ >= std::chrono::seconds(3))
+      RestartReceiveIce();
+  } else if (!snapshot.disconnected) {
+    disconnected_since_.reset();
+  }
+}
+
 void TalkSessionPort::PollMedia() {
+  if (detached_ && retained_)
+    return;
   members_.ExpireLevels();
   if (!receiver_) {
+    return;
+  }
+  if (ice_deadline_ && (media_mode() != app::MediaMode::kSfu ||
+                        (auto_ && auto_->phase() != 0))) {
+    ice_deadline_.reset();
+    disconnected_since_.reset();
+    ++ice_attempt_;
+  }
+  if (ice_deadline_ && Clock::now() >= *ice_deadline_) {
+    Fail(app::ErrorCode::kNetwork);
     return;
   }
   if (offer_deadline_ && Clock::now() >= *offer_deadline_) {
@@ -482,6 +634,8 @@ void TalkSessionPort::PollMedia() {
       }
       if (pending_ &&
           std::holds_alternative<app::SetOutputGain>(pending_->payload)) {
+        if (reply.error == media::ReceiveError::kNone)
+          applied_gain_ = std::get<app::SetOutputGain>(pending_->payload).gain;
         Finish(reply.error == media::ReceiveError::kNone
                    ? app::ErrorCode::kNone
                    : reply.error == media::ReceiveError::kInvalidArgument
@@ -512,10 +666,12 @@ void TalkSessionPort::PollMedia() {
         if (++consecutive_inspect_timeouts_ >= 3) {
           Fail(app::ErrorCode::kTimeout);
         }
-      } else if (reply.error != media::ReceiveError::kNone) {
+      } else if (reply.error != media::ReceiveError::kNone &&
+                 reply.error != media::ReceiveError::kNetwork) {
         Fail(app::ErrorCode::kInternal);
       } else {
         consecutive_inspect_timeouts_ = 0;
+        CheckMediaHealth(reply.snapshot);
       }
       continue;
     }
@@ -570,6 +726,11 @@ void TalkSessionPort::PollMedia() {
     auto_->Tick(Clock::now());
     if (auto snapshot = auto_->TakeSnapshot()) {
       audio_status_.backend = std::move(*snapshot);
+      // AnswerPath supplies an actual PC snapshot before the next periodic
+      // inspection. End this attempt before a subsequent failure can occur.
+      if (ice_deadline_ && audio_status_.backend.connected &&
+          audio_status_.backend.error == media::ReceiveError::kNone)
+        CheckMediaHealth(audio_status_.backend);
     }
     if (auto_->error() != app::ErrorCode::kNone) {
       Fail(auto_->error());
@@ -608,6 +769,28 @@ void TalkSessionPort::PollMedia() {
       return;
     }
   }
+  if (media_close_started_) {
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        Clock::now() - *media_close_started_);
+    const bool released = receiver_->closed();
+    if (released ||
+        (!media_close_slow_ && elapsed >= options_.control.shutdown_timeout)) {
+      logging::Emit(
+          released ? logging::Level::kInfo : logging::Level::kWarning,
+          released ? "media.release_complete" : "media.release_slow",
+          {{"generation", media_generation_}, {"elapsed_ms", elapsed.count()}});
+      media_close_slow_ = true;
+      if (released)
+        media_close_started_.reset();
+    }
+  }
+  if (receiver_->closed() && waiting_fresh_join_ && pending_) {
+    waiting_fresh_join_ = false;
+    auto action = std::move(*pending_);
+    pending_.reset();
+    Start(action);
+    return;
+  }
   if (receiver_->closed() && deferred_close_) {
     const auto error = *deferred_close_;
     deferred_close_.reset();
@@ -621,7 +804,9 @@ void TalkSessionPort::PollMedia() {
   }
   if (receiver_->closed()) {
     const auto error = audio_status_.backend.error;
+    const auto capture_error = audio_status_.backend.capture.error;
     audio_status_.backend = {};
+    audio_status_.backend.capture.error = capture_error;
     audio_status_.backend.error = error;
   } else if (media_ready_ && (!p2p_ || !p2p_->assigned() || p2p_->selected()) &&
              !inspect_job_ && !answer_job_ &&
@@ -630,7 +815,8 @@ void TalkSessionPort::PollMedia() {
     const auto now = Clock::now();
     if (now >= next_inspect_) {
       inspect_job_ = receiver_->Inspect(media_generation_);
-      next_inspect_ = now + std::chrono::seconds(1);
+      next_inspect_ = now + (ice_deadline_ ? std::chrono::milliseconds(200)
+                                           : std::chrono::milliseconds(1000));
     } else if (video_poll_.due(now)) {
       inspect_job_ = receiver_->InspectVideo(media_generation_);
       video_poll_.Attempted(now);
@@ -711,6 +897,10 @@ bool TalkSessionPort::Request(const std::string& method, const Json& data) {
                         {{"code", static_cast<int>(validation_error_)}});
           Finish(validation_error_);
         } else {
+          if (std::holds_alternative<app::JoinRoom>(pending_->payload)) {
+            confirmed_ = true;
+            recovery_deadline_.reset();
+          }
           Finish(app::ErrorCode::kNone);
         }
       },
@@ -726,6 +916,7 @@ void TalkSessionPort::Hello() {
     return;
   }
   hello_sent_ = true;
+  hello_sent_at_ = Clock::now();
   const bool p2p_capable =
       receiver_ != nullptr &&
       (options_.media_preference == app::MediaPreference::kP2p ||
@@ -737,9 +928,11 @@ void TalkSessionPort::Hello() {
        {"code", options_.video_receive.has_value()},
        {"state",
         std::string(app::MediaPreferenceName(options_.media_preference))}});
-  Request("session.hello",
-          Capabilities(receiver_ != nullptr, options_.video_receive.has_value(),
-                       p2p_capable));
+  auto data = Capabilities(receiver_ != nullptr,
+                           options_.video_receive.has_value(), p2p_capable);
+  if (detached_ && !session_id_.empty())
+    data["resume"] = {{"session_id", session_id_}};
+  Request("session.hello", data);
 }
 
 bool TalkSessionPort::ValidateHello(const Json& data) {
@@ -754,11 +947,55 @@ bool TalkSessionPort::ValidateHello(const Json& data) {
   if (interval != data.end() && !interval->is_number_integer()) {
     return false;
   }
-  heartbeat_seconds_ = data.value("heartbeat_interval", 15);
-  if (heartbeat_seconds_ < 1 || heartbeat_seconds_ > 30 ||
-      data.value("resumed", false)) {
-    return false;  // No resume request/capability has been implemented yet.
+  if (data.contains("resume_ttl")) {
+    const auto& ttl = data.at("resume_ttl");
+    if (!ttl.is_number_integer() || ttl < 0 || ttl > 2147483647)
+      return false;
+    resume_ttl_ = std::chrono::seconds(ttl.get<int>());
+  } else {
+    resume_ttl_.reset();
   }
+  members_.ResetServerTime();
+  if (data.contains("server_time") &&
+      data.at("server_time").is_number_integer())
+    members_.ServerTime(data.at("server_time").get<std::int64_t>(),
+                        hello_sent_at_);
+  missed_pings_ = 0;
+  heartbeat_seconds_ = data.value("heartbeat_interval", 15);
+  const bool resumed = data.value("resumed", false);
+  const auto id = data.at("session_id").get<std::string>();
+  if (heartbeat_seconds_ < 1 || heartbeat_seconds_ > 30 || id.size() > 64 ||
+      (detached_ && !self_uid_.empty() && data.at("uid") != self_uid_) ||
+      (resumed && (!detached_ || session_id_ != id)))
+    return false;
+  resumed_room_.reset();
+  if (resumed && data.contains("room")) {
+    const auto& view = data.at("room");
+    if (!view.is_object() || !view.contains("room") ||
+        !view.at("room").is_object() ||
+        view.at("room").value("room_id", std::string{}) != target_room_) {
+      validation_error_ = app::ErrorCode::kForbidden;
+      return false;
+    }
+    if (retained_ && auto_ && auto_->actual() == app::MediaMode::kP2p &&
+        view.value("media_mode", std::string{}) == "p2p" &&
+        !auto_->MatchesPeer(view)) {
+      // An obsolete peer cannot be reused for a different assignment.
+      CloseMedia();
+    }
+    resumed_room_ = view;
+    members_.Begin(self_uid_, target_display_);
+  } else {
+    if (resumed && confirmed_) {
+      validation_error_ = app::ErrorCode::kForbidden;
+      return false;
+    }
+    if (retained_)
+      CloseMedia();
+    detached_ = false;
+    confirmed_ = false;
+  }
+  session_id_ = id;
   ice_servers_.clear();
   if (receiver_) {
     const auto servers = data.find("ice_servers");
@@ -833,6 +1070,15 @@ bool TalkSessionPort::ValidateResponse(const RpcResult& result) {
             options_.media_preference != app::MediaPreference::kP2p)) &&
           *mode != "sfu") {
         return false;
+      }
+      const auto self = result.data.find("self");
+      if (self != result.data.end()) {
+        if (!members_.RestoreSelf(*self, gate_->is_open())) {
+          gate_->Close();
+          return false;
+        }
+        if (self->at("audio").at("muted").get<bool>())
+          gate_->Close();
       }
       const bool accepted =
           (!room->contains("role") ||
@@ -924,13 +1170,21 @@ void TalkSessionPort::OnNotification(const protocol::Message& message) {
        message.method == "room.peerUpdated")) {
     p2p_->MembersChanged(members_.snapshot(), Clock::now());
   }
-  if (message.method == "media.forceMute" ||
+  if (message.method == "floor.revoked" ||
+      message.method == "room.policyChanged")
+    members_.Floor({{"holder", nullptr}});
+  if ((message.method == "floor.state" &&
+       members_.snapshot().has_floor != true) ||
+      message.method == "media.forceMute" ||
       message.method == "floor.revoked" ||
       message.method == "room.policyChanged") {
     gate_->Close();
   }
   if (message.method == "session.kicked") {
-    Fail(app::ErrorCode::kUnauthorized);
+    const auto reason = message.data.find("reason");
+    Fail(reason != message.data.end() && *reason == "kicked"
+             ? app::ErrorCode::kForbidden
+             : app::ErrorCode::kUnauthorized);
   } else if (message.method == "room.closed") {
     const auto reason = message.data.find("reason");
     if (leaving_ && reason != message.data.end() && *reason == "empty") {
@@ -945,6 +1199,15 @@ void TalkSessionPort::Finish(app::ErrorCode error) {
     return;
   }
   const auto ticket = pending_->ticket;
+  if (detached_ && transport_active_ &&
+      std::holds_alternative<app::Connect>(pending_->payload) &&
+      (error == app::ErrorCode::kTimeout || error == app::ErrorCode::kNetwork))
+    preserve_session_ = true;
+  if (join_sent_ && std::holds_alternative<app::JoinRoom>(pending_->payload)) {
+    preserve_session_ = options_.resume_session && transport_active_ &&
+                        error == app::ErrorCode::kTimeout;
+    join_sent_ = false;
+  }
   pending_.reset();
   asio::post(io_, [done = done_, ticket, error] { done(ticket, error); });
 }
@@ -965,10 +1228,18 @@ void TalkSessionPort::Cancel(app::ActionTicket ticket) noexcept {
   if (!IsPending(ticket)) {
     return;
   }
+  // A timeout during a resume handshake is still the same outage. Do
+  // not send bye or erase the prior session while retries remain.
+  const bool resuming =
+      detached_ && std::holds_alternative<app::Connect>(pending_->payload);
+  preserve_session_ = options_.resume_session && (join_sent_ || resuming) &&
+                      transport_active_ && Clock::now() >= pending_->deadline;
+  join_sent_ = false;
   pending_.reset();
   waiting_media_close_ = false;
   deferred_close_.reset();
-  CloseMedia();
+  if (!preserve_session_ || !retained_)
+    CloseMedia();
   StopTimers();
   // No old RPC callback may complete the new leave/bye transaction.
   try {
@@ -984,6 +1255,8 @@ void TalkSessionPort::StopTimers() {
 }
 
 void TalkSessionPort::Tick(app::ControlTime now) {
+  if (members_.ExpireFloor(now))
+    gate_->Close();
   PollMedia();
   rpc_.Tick(now);
   if (ready_ && members_.ready() && !leaving_ && !closing_ &&
@@ -1001,14 +1274,24 @@ void TalkSessionPort::Tick(app::ControlTime now) {
   const auto serial = connection_serial_;
   const auto id = rpc_.Begin(
       "session.ping", Json::object(),
-      [this, serial](RpcResult result) {
+      [this, serial, now](RpcResult result) {
         if (serial != connection_serial_ || !heartbeat_enabled_) {
           return;
         }
         ping_pending_ = false;
         if (!result.ok) {
+          if ((result.code == 480 || result.code == 504) &&
+              ++missed_pings_ < 2) {
+            next_ping_ = Clock::now() + std::chrono::milliseconds(250);
+            return;
+          }
           Fail(RpcError(result.code));
         } else {
+          missed_pings_ = 0;
+          if (result.data.contains("server_time") &&
+              result.data.at("server_time").is_number_integer())
+            members_.ServerTime(
+                result.data.at("server_time").get<std::int64_t>(), now);
           next_ping_ = Clock::now() + std::chrono::seconds(heartbeat_seconds_);
         }
       },
@@ -1021,7 +1304,20 @@ void TalkSessionPort::Tick(app::ControlTime now) {
 void TalkSessionPort::Fail(app::ErrorCode error) {
   logging::Emit(logging::Level::kError, "session.failed",
                 {{"code", static_cast<int>(error)}});
-  CloseMedia();
+  // Keep the bound DTLS transport when an in-place ICE attempt expires.
+  // A new PeerConnection cannot reuse that server-side binding.
+  if (options_.resume_session && confirmed_ && media_ready_ &&
+      (!inspect_deadline_ || Clock::now() < *inspect_deadline_) &&
+      (error == app::ErrorCode::kNetwork ||
+       error == app::ErrorCode::kTimeout) &&
+      auto_ && auto_->CanRetain()) {
+    ice_deadline_.reset();
+    disconnected_since_.reset();
+    ++ice_attempt_;
+    detached_ = retained_ = true;
+  } else {
+    CloseMedia();
+  }
   gate_->Close();
   StopTimers();
   ready_ = false;
@@ -1043,7 +1339,8 @@ void TalkSessionPort::Close() {
     Finish(app::ErrorCode::kNone);
     return;
   }
-  if (hello_sent_ && !bye_complete_ && transport_.is_open()) {
+  if (!preserve_session_ && hello_sent_ && !bye_complete_ &&
+      transport_.is_open()) {
     const auto ticket = pending_->ticket;
     const auto remaining =
         std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1071,20 +1368,49 @@ void TalkSessionPort::Close() {
 }
 
 void TalkSessionPort::OnClosed(TransportClose close) {
-  CloseMedia();
   transport_active_ = ready_ = false;
   StopTimers();
   const bool expected = pending_ && std::holds_alternative<app::CloseTransport>(
                                         pending_->payload);
-  const auto error =
-      failure_ != app::ErrorCode::kNone ? failure_ : TransportFailure(close);
+  const auto error = close.close_code == 4001 || close.close_code == 4003 ||
+                             failure_ == app::ErrorCode::kNone
+                         ? TransportFailure(close)
+                         : failure_;
+  const bool retry =
+      options_.resume_session &&
+      (preserve_session_ || (!expected && !leaving_ && !closing_)) &&
+      !session_id_.empty() &&
+      (error == app::ErrorCode::kNetwork || error == app::ErrorCode::kTimeout);
+  gate_->Close();
+  preserve_session_ = false;
+  if (retry && resume_ttl_ && !recovery_deadline_)
+    recovery_deadline_ = Clock::now() + *resume_ttl_;
+  if (!retry)
+    recovery_deadline_.reset();
+  detached_ = retry;
+  resumed_room_.reset();
+  levels_requested_ = false;
+  if (retry && media_ready_ && auto_ && auto_->CanRetain()) {
+    ice_deadline_.reset();
+    disconnected_since_.reset();
+    ++ice_attempt_;
+    retained_ = true;
+    inspect_deadline_.reset();
+    members_.Clear();
+  } else {
+    CloseMedia();
+  }
+  if (!retry) {
+    session_id_.clear();
+    confirmed_ = false;
+  }
   if (pending_) {
     const bool clean_close =
         close.error == TransportError::kClosed &&
         (close.close_code == 1000 || close.close_code == 1001);
     const auto completion =
         expected ? (clean_close ? close_error_ : error) : error;
-    if (expected && receiver_ && !receiver_->closed()) {
+    if (expected && !retained_ && receiver_ && !receiver_->closed()) {
       deferred_close_ = completion;
     } else {
       Finish(completion);

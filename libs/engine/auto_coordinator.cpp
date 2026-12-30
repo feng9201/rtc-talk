@@ -116,6 +116,8 @@ bool AutoCoordinator::BeginP2p(const Json& data,
 bool AutoCoordinator::Joined(const Json& data,
                              const app::MembersSnapshot& members, Time now) {
   members_ = members;
+  // A detached transport suspended polling, not an active negotiation.
+  p2p_.ResumePolling(now);
   const auto mode = data.value("media_mode", std::string{});
   if (mode == "p2p") {
     if (preference_ == app::MediaPreference::kSfu) {
@@ -124,6 +126,10 @@ bool AutoCoordinator::Joined(const Json& data,
     return BeginP2p(data, members, now);
   }
   if (mode == "sfu") {
+    if (actual_ == Mode::kP2p) {
+      Begin(Mode::kSfu, now);
+      return true;
+    }
     actual_ = Mode::kSfu;
     return true;
   }
@@ -303,6 +309,10 @@ bool AutoCoordinator::Start(std::optional<std::uint64_t> id, Kind kind,
   return true;
 }
 void AutoCoordinator::Abort(Error error) {
+  if (rolling_back_) {
+    fatal_ = error;
+    return;
+  }
   last_error_ = error;
   if (mode_request_) {
     Ack(*mode_request_, false, error == Error::kTimeout ? 504 : 500);
@@ -383,6 +393,10 @@ bool AutoCoordinator::Reply(const media::ReceiveReply& reply, Time now) {
   }
   const auto job = *job_;
   job_.reset();
+  if (rolling_back_ && now >= deadline_) {
+    fatal_ = Error::kTimeout;
+    return true;
+  }
   if (reply.cancelled || reply.kind != job.kind ||
       (job.kind != Kind::kPreparePath && reply.path != job.path) ||
       now >= job.deadline || reply.error != media::ReceiveError::kNone) {
@@ -397,7 +411,11 @@ bool AutoCoordinator::Reply(const media::ReceiveReply& reply, Time now) {
       fatal_ =
           Error::kInternal;  // Never resume an unknown display lease owner.
     } else {
-      Abort(now >= job.deadline ? Error::kTimeout : Error::kInternal);
+      Abort(now >= job.deadline || reply.error == media::ReceiveError::kTimeout
+                ? Error::kTimeout
+                : reply.error == media::ReceiveError::kNetwork
+                      ? Error::kNetwork
+                      : Error::kInternal);
     }
     return true;
   }
@@ -513,6 +531,10 @@ bool AutoCoordinator::Reply(const media::ReceiveReply& reply, Time now) {
 }
 void AutoCoordinator::Tick(Time now) {
   if (!armed_ || fatal_ != Error::kNone) {
+    return;
+  }
+  if (rolling_back_ && now >= deadline_) {
+    fatal_ = Error::kTimeout;
     return;
   }
   if (job_) {

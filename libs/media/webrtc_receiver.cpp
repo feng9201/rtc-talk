@@ -311,8 +311,7 @@ class WebRtcReceiver final : public MediaPath {
       auto remote = webrtc::make_ref_counted<ApplyDescription>();
       auto applied = remote->result.get_future();
       peer_->SetRemoteDescription(remote.get(), description.release());
-      if (applied.wait_for(std::chrono::seconds(5)) !=
-          std::future_status::ready) {
+      if (!WaitForResult(applied, Clock::now() + std::chrono::seconds(5))) {
         return ReceiveError::kTimeout;
       }
       if (!applied.get()) {
@@ -381,8 +380,7 @@ class WebRtcReceiver final : public MediaPath {
                                } catch (...) { /* SDK boundary. */
                                }
                              });
-      if (completed.wait_for(std::chrono::seconds(5)) !=
-          std::future_status::ready) {
+      if (!WaitForResult(completed, Clock::now() + std::chrono::seconds(5))) {
         return ReceiveError::kTimeout;
       }
       return completed.get() ? ReceiveError::kNone : ReceiveError::kSdp;
@@ -441,7 +439,7 @@ class WebRtcReceiver final : public MediaPath {
       auto remote = webrtc::make_ref_counted<ApplyDescription>();
       auto applied = remote->result.get_future();
       peer_->SetRemoteDescription(remote.get(), description.release());
-      if (applied.wait_until(deadline) != std::future_status::ready) {
+      if (!WaitForResult(applied, deadline)) {
         return {ReceiveError::kTimeout, {}};
       }
       if (!applied.get()) {
@@ -669,6 +667,9 @@ class WebRtcReceiver final : public MediaPath {
     ReceiveSnapshot status;
     try {
       const auto state = observer_.state();
+      status.disconnected =
+          state ==
+          webrtc::PeerConnectionInterface::PeerConnectionState::kDisconnected;
       status.connected =
           state ==
           webrtc::PeerConnectionInterface::PeerConnectionState::kConnected;
@@ -686,6 +687,7 @@ class WebRtcReceiver final : public MediaPath {
       }
       host_->worker()->BlockingCall([&] {
         status.playing = host_->device()->Playing();
+        status.capture = host_->capture_status();
         status.recording = host_->device()->Recording();
         bool stereo = false;
         if (host_->device()->StereoPlayout(&stereo) != 0) {
@@ -697,14 +699,16 @@ class WebRtcReceiver final : public MediaPath {
           }
         }
       });
-      if (status.recording) {
+      if (status.capture.error != CaptureError::kNone && options_.capture_gate)
+        options_.capture_gate->Close();
+      if (status.recording && !options_.capture) {
         status.error = ReceiveError::kInternal;
       }
       auto observer = webrtc::make_ref_counted<ReceiveStatsObserver>();
       auto future = observer->result.get_future();
       peer_->GetStats(observer.get());
-      if (future.wait_for(std::chrono::milliseconds(750)) !=
-          std::future_status::ready) {
+      if (!WaitForResult(future,
+                         Clock::now() + std::chrono::milliseconds(750))) {
         if (status.error == ReceiveError::kNone) {
           status.error = ReceiveError::kTimeout;
         }
@@ -801,6 +805,19 @@ class WebRtcReceiver final : public MediaPath {
   }
 
  private:
+  template <typename T>
+  bool WaitForResult(std::future<T>& result, Clock::time_point deadline) const {
+    while (!options_.cancelled || !options_.cancelled->load()) {
+      const auto now = Clock::now();
+      if (now >= deadline)
+        return false;
+      if (result.wait_until(
+              std::min(deadline, now + std::chrono::milliseconds(20))) ==
+          std::future_status::ready)
+        return !options_.cancelled || !options_.cancelled->load();
+    }
+    return false;
+  }
   ReceiveAnswer MakeLocalDescription(bool offer, Clock::time_point deadline) {
     auto answer = webrtc::make_ref_counted<CreateAnswer>();
     auto generated = answer->result.get_future();
@@ -809,7 +826,7 @@ class WebRtcReceiver final : public MediaPath {
     } else {
       peer_->CreateAnswer(answer.get(), {});
     }
-    if (generated.wait_until(deadline) != std::future_status::ready) {
+    if (!WaitForResult(generated, deadline)) {
       return {ReceiveError::kTimeout, {}};
     }
     auto local = generated.get();
@@ -819,7 +836,7 @@ class WebRtcReceiver final : public MediaPath {
     auto commit = webrtc::make_ref_counted<ApplyDescription>();
     auto committed = commit->result.get_future();
     peer_->SetLocalDescription(commit.get(), local.release());
-    if (committed.wait_until(deadline) != std::future_status::ready) {
+    if (!WaitForResult(committed, deadline)) {
       return {ReceiveError::kTimeout, {}};
     }
     if (!committed.get()) {

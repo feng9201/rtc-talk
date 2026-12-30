@@ -4,6 +4,8 @@
  */
 #include "rtc_client/media/receive_worker.h"
 
+#include <sys/wait.h>
+#include <unistd.h>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -12,6 +14,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "rtc_client/client_gateway/release_guard.h"
 
 #include "rtc_client/media/receiver.h"
 #include "test.h"
@@ -100,8 +103,12 @@ media::ReceiverOptions Options() {
 }
 void CloseBarrier() {
   State state;
+  std::shared_ptr<const std::atomic<bool>> cancellation;
   auto worker = media::ReceiveWorker::Create(
-      [&state](const media::ReceiverOptions&, media::ReceiveError* error) {
+      [&state, &cancellation](const media::ReceiverOptions& options,
+                              media::ReceiveError* error) {
+        cancellation = options.cancelled;
+        CHECK(cancellation && !cancellation->load());
         *error = media::ReceiveError::kNone;
         return std::make_unique<Receiver>(&state);
       },
@@ -151,6 +158,8 @@ void CloseBarrier() {
   CHECK(!worker->Inspect(1));  // In flight + queued fill the bound.
   worker->Close();             // Must remain accepted when all slots are used.
   CHECK(!worker->closed());
+  CHECK(cancellation->load());
+  worker->Close();
   CHECK(!worker->Answer(1, "late-offer"));
   {
     std::unique_lock<std::mutex> lock(state.mutex);
@@ -181,6 +190,35 @@ void CloseBarrier() {
   worker->Close();
   Await([&] { return worker->closed(); });
 }
+void BlockedRelease() {
+  const auto child = fork();
+  CHECK(child >= 0);
+  if (!child) {
+    State state;
+    auto worker = media::ReceiveWorker::Create(
+        [&state](const auto&, media::ReceiveError* error) {
+          *error = media::ReceiveError::kNone;
+          return std::make_unique<Receiver>(&state);
+        });
+    CHECK(worker && worker->Initialize(1, Options()));
+    Await([&] { return !worker->TakeReplies().empty(); });
+    worker->Close();
+    worker->Close();
+    {
+      std::unique_lock<std::mutex> lock(state.mutex);
+      CHECK(state.condition.wait_for(lock, std::chrono::seconds(1),
+                                     [&] { return state.destructor_entered; }));
+    }
+    CHECK(!worker->closed());
+    rtc_client::client_gateway::ReleaseGuard guard(
+        std::chrono::milliseconds(100));
+    worker.reset();
+    std::_Exit(1);
+  }
+  int status = 0;
+  CHECK(waitpid(child, &status, 0) == child);
+  CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 74);
+}
 void FailedInitialization() {
   auto worker = media::ReceiveWorker::Create(
       [](const media::ReceiverOptions&,
@@ -209,6 +247,7 @@ void FailedInitialization() {
 }  // namespace
 int main() {
   return TestMain([] {
+    BlockedRelease();
     CloseBarrier();
     FailedInitialization();
   });

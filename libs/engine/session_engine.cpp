@@ -168,6 +168,10 @@ class SessionEngine::Impl final {
     std::lock_guard<std::mutex> lock(mutex_);
     return members_;
   }
+  std::optional<app::ControlTime> recovery_deadline() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return recovery_deadline_;
+  }
   media::ReceiveStatus audio_status() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return audio_status_;
@@ -263,6 +267,7 @@ class SessionEngine::Impl final {
     {
       std::lock_guard<std::mutex> lock(mutex_);
       snapshot_ = current;
+      recovery_deadline_ = port_.recovery_deadline();
       media_mode_ = port_.transition();
       media_mode_.revision = current.revision;
       media_mode_.generation = current.generation;
@@ -338,6 +343,7 @@ class SessionEngine::Impl final {
   std::optional<Envelope> shutdown_;
   std::shared_future<app::Submission> shutdown_receipt_;
   app::SessionSnapshot snapshot_;
+  std::optional<app::ControlTime> recovery_deadline_;
   app::MediaModeSnapshot media_mode_;
   app::MembersSnapshot members_;
   media::ReceiveStatus audio_status_;
@@ -370,9 +376,13 @@ std::unique_ptr<SessionEngine> SessionEngine::Create(
       !credentials || !WsTransport::ValidOptions(transport) ||
       (options.audio_receive &&
        (!receiver_factory ||
-        !media::ValidReceiverOptions(
-            {*options.audio_receive, {}, options.video_receive, 1}))) ||
+        !media::ValidReceiverOptions({*options.audio_receive,
+                                      {},
+                                      options.video_receive,
+                                      1,
+                                      options.audio_capture}))) ||
       (options.video_receive && !options.audio_receive) ||
+      (options.audio_capture && !options.audio_receive) ||
       options.command_capacity == 0 || options.command_capacity > 4096 ||
       options.tick_interval.count() <= 0 ||
       options.tick_interval > std::chrono::milliseconds(100)) {
@@ -407,6 +417,9 @@ app::SessionSnapshot SessionEngine::snapshot() const {
 }
 app::MembersSnapshot SessionEngine::members() const {
   return impl_->members();
+}
+std::optional<app::ControlTime> SessionEngine::recovery_deadline() const {
+  return impl_->recovery_deadline();
 }
 media::ReceiveStatus SessionEngine::audio_status() const {
   return impl_->audio_status();

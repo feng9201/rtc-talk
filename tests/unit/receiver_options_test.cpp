@@ -15,6 +15,16 @@ int main() {
     CHECK(!rtc_client::media::ValidReceiverOptions(options));
     options.output.identity = "explicit-output-identity";
     CHECK(rtc_client::media::ValidReceiverOptions(options));
+    options.capture = rtc_client::media::CaptureProfile{};
+    CHECK(!rtc_client::media::ValidReceiverOptions(options));
+    options.capture->identity = "default";
+    CHECK(!rtc_client::media::ValidReceiverOptions(options));
+    options.capture->identity = "hw:CARD=test,DEV=0";
+    CHECK(rtc_client::media::ValidReceiverOptions(options));
+    options.capture->channels = 2;
+    CHECK(!rtc_client::media::ValidReceiverOptions(options));
+    options.capture->channels = 1;
+    options.capture.reset();
     options.output.gain = std::numeric_limits<double>::quiet_NaN();
     CHECK(!rtc_client::media::ValidReceiverOptions(options));
     options.output.gain = 0.25;

@@ -119,6 +119,7 @@ void BuildRoomPage(Workspace& view) {
   auto* microphone =
       Control(bar, controls, theme::Icon::MicOff,
               QStringLiteral("麦克风不可用\n设备待确认"), "room-microphone");
+  view.microphone = microphone;
   microphone->parentWidget()->setEnabled(false);
   microphone->parentWidget()->setToolTip(
       QStringLiteral("采集设备待确认，当前不采集或发送音频"));
@@ -191,13 +192,14 @@ void BuildRoomPage(Workspace& view) {
   audio_layout->addWidget(
       Text(audio_page, QStringLiteral("麦克风输入"), "PanelHead"));
   auto* input = new QComboBox(audio_page);
+  view.room_capture_device = input;
   input->setObjectName("room-microphone-device");
   input->addItem(QStringLiteral("采集设备待确认"));
   input->setEnabled(false);
   audio_layout->addWidget(input);
-  audio_layout->addWidget(
-      Text(audio_page, QStringLiteral("麦克风不可用，当前未采集、未发送。"),
-           "Hint"));
+  view.room_capture_hint =
+      Text(audio_page, QStringLiteral("未启用采集；未发送音频。"), "Hint");
+  audio_layout->addWidget(view.room_capture_hint);
   audio_layout->addStretch();
   side_pages->addWidget(audio_page);
   auto* diagnostics = new QWidget(side_pages);

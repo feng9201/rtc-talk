@@ -10,7 +10,7 @@
 | include/rtc_client/client_api.h、libs/client_api | 版本化会话 C ABI、明确导出范围和独立共享库 |
 | include/rtc_client/platform、libs/platform/linux | Linux 信号源；主线程在其他工作线程启动前安装 |
 | apps/rtc-talk、libs/application/process_host.cpp | 薄 main、参数/配置/日志/身份/信号装配；不编写远端协议或媒体逻辑 |
-| include/rtc_client/client_gateway、libs/client_gateway | 前端无关的会话工作流，消费 C API 受理/终态，处理连接入房、有效凭证准入与退出 |
+| include/rtc_client/client_gateway、libs/client_gateway | 前端无关的会话工作流，消费 C API 受理/终态，处理连接入房、有效凭证准入与退出。release_guard.h 为独立进程提供最终销毁超时保护 |
 | include/rtc_client/frontend、libs/frontend | UI 前端宿主：有界启动、后台认证/Runtime 所有权、停止/关闭保留及非秘密快照 |
 | include/rtc_client/ui、libs/ui、apps/rtc-talk-ui | Qt Widgets workspace 页面、KeyboardApplication 虚拟键盘、状态/动作宿主与薄入口；不直接调用信令或媒体 SDK |
 | include/rtc_client/identity、libs/identity | 通用凭证值与显式 /dev/token HTTP(S) 适配器，不依赖 Node |
@@ -55,3 +55,11 @@ P2P增量：`application/p2p_session.{h,cpp}`为角色/会话隔离组件；`med
 2026-11-17实际增量：libs/engine/auto_coordinator.{h,cpp}（auto事务）；include/rtc_client/media/video_decode_gate.h（SSRC活动路径/解码排空）；tests/unit/auto_backend_fixture.h与auto_coordinator_test.cpp（媒体替身/重复切换/失败回退）；现有session_engine_test.cpp增加真实WS双角色auto循环。SDK后端、C API/gateway/frontend/正式GUI已接通，未把实验或Node工程引入客户端。
 
 设备设置视图位于 libs/ui/device_settings.h/.cpp，通过现有ConnectionEditor/PlaybackSelector及FrontendSnapshot工作，不新增媒体/IO所有者；对应真实Widgets回归 tests/integration/device_settings_test.cpp。
+
+## 2026-12-09采集组件
+
+- include/rtc_client/media/audio_capture.h、libs/audio/：无WebRTC依赖的原生采集与格式转换。
+- libs/media/capture_device.*：公开ADM接口桥接、默认发送门控。
+- libs/ui/capture_projection.*：区分配置、实际采集与发送状态的只读投影。
+- third_party/miniaudio/：固定开源版本及来源/hash/许可证，不使用其他工程build产物。
+- tests/integration/audio_capture_device_test.cpp、capture_host_device_test.cpp：真实本地PCM/SDK桥接/停启回收，无入房或播放。

@@ -15,6 +15,7 @@ struct ConnectionSettings {
   std::string ca_file;
   bool audio_receive = false;
   std::string output_identity;
+  std::string capture_identity;
   double gain = 0.25;
 };
 enum class ConfigurationError { kNone, kRead, kInvalid, kWrite, kExists };

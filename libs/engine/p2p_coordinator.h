@@ -51,6 +51,10 @@ class P2pCoordinator final {
   bool Ready() const;
   bool Selected(Time now);
   bool MatchesSession(const protocol::Json& data) const;
+  void ResumePolling(Time now) {
+    if (job_ && job_->kind == media::ReceiveJobKind::kPollPeerEvents)
+      job_->deadline = now + timeout_;
+  }
   bool busy() const { return job_.has_value(); }
   application::ErrorCode error() const { return error_; }
 

@@ -44,10 +44,11 @@ class DevelopmentIdentity final {
   DevelopmentIdentity& operator=(const DevelopmentIdentity&) = delete;
   DevelopmentIdentity(DevelopmentIdentity&&) = delete;
   DevelopmentIdentity& operator=(DevelopmentIdentity&&) = delete;
-  IdentityResult Fetch(const std::string& endpoint, const std::string& ca_file,
-                       const std::string& uid, const std::string& room,
-                       bool allow_plaintext,
-                       const std::function<bool()>& cancelled);
+  IdentityResult Fetch(
+      const std::string& endpoint, const std::string& ca_file,
+      const std::string& uid, const std::string& room, bool allow_plaintext,
+      const std::function<bool()>& cancelled,
+      std::chrono::milliseconds budget = std::chrono::seconds(5));
 
  private:
   DevelopmentIdentity() = default;

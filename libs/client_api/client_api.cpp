@@ -211,7 +211,8 @@ rtc_client_status QueueCommand(rtc_client_v1* client,
 }
 
 rtc_client_status Create(const rtc_client_options_v1* options,
-                         rtc_client_v1** output, eng::SettingsPolicy policy) {
+                         rtc_client_v1** output, eng::SettingsPolicy policy,
+                         bool resume = false) {
   return Boundary([&]() -> rtc_client_status {
     if (!options || !output || *output) {
       return RTC_CLIENT_INVALID_ARGUMENT;
@@ -223,7 +224,7 @@ rtc_client_status Create(const rtc_client_options_v1* options,
         options->settings_json.size == 0) {
       return RTC_CLIENT_INVALID_ARGUMENT;
     }
-    const auto settings =
+    auto settings =
         eng::DecodeSettings(std::string_view(options->settings_json.data,
                                              options->settings_json.size),
                             policy);
@@ -245,6 +246,7 @@ rtc_client_status Create(const rtc_client_options_v1* options,
       return RTC_CLIENT_CONFIGURATION;
     }
 #endif
+    settings.options->resume_session = resume;
     client->engine = eng::SessionEngine::Create(
         *settings.options, client->credentials, std::move(receiver_factory));
     if (!client->engine) {
@@ -276,6 +278,17 @@ rtc_client_status rtc_client_v1_create_development(
                 allow_plaintext == 1
                     ? eng::SettingsPolicy::kDevelopmentPlaintext
                     : eng::SettingsPolicy::kProduction);
+}
+
+rtc_client_status rtc_client_v1_create_recoverable(
+    const rtc_client_options_v1* options, uint32_t allow_plaintext,
+    rtc_client_v1** output) {
+  if (allow_plaintext > 1)
+    return RTC_CLIENT_INVALID_ARGUMENT;
+  return Create(options, output,
+                allow_plaintext ? eng::SettingsPolicy::kDevelopmentPlaintext
+                                : eng::SettingsPolicy::kProduction,
+                true);
 }
 
 rtc_client_status rtc_client_v1_replace_token(rtc_client_v1* client,
@@ -517,6 +530,57 @@ rtc_client_status rtc_client_v1_safety_mute(rtc_client_v1* client) {
       return RTC_CLIENT_INVALID_ARGUMENT;
     }
     client->engine->SafetyMute();
+    return RTC_CLIENT_OK;
+  });
+}
+
+rtc_client_status rtc_client_v1_recovery_remaining_ms(rtc_client_v1* client,
+                                                      int64_t* output) {
+  return Boundary([&]() -> rtc_client_status {
+    if (!client || !output)
+      return RTC_CLIENT_INVALID_ARGUMENT;
+    const auto deadline = client->engine->recovery_deadline();
+    *output =
+        deadline ? std::max<std::int64_t>(
+                       0, std::chrono::duration_cast<std::chrono::milliseconds>(
+                              *deadline - std::chrono::steady_clock::now())
+                              .count())
+                 : -1;
+    return RTC_CLIENT_OK;
+  });
+}
+rtc_client_status rtc_client_v1_capture_snapshot(
+    rtc_client_v1* client, rtc_client_capture_snapshot_v1* output) {
+  return Boundary([&]() -> rtc_client_status {
+    if (!client || !output)
+      return RTC_CLIENT_INVALID_ARGUMENT;
+    if (!ValidStruct(output))
+      return RTC_CLIENT_ABI_MISMATCH;
+    const auto status = client->engine->audio_status();
+    const auto& capture = status.backend.capture;
+    rtc_client_capture_snapshot_v1 value{};
+    value.struct_size = sizeof(value);
+    value.abi_version = RTC_CLIENT_ABI_V1;
+    value.generation = status.generation;
+    value.configured = !status.resources_closed && capture.configured;
+    value.recording = !status.resources_closed && capture.running;
+    value.resources_closed = status.resources_closed;
+    value.error = static_cast<std::uint32_t>(capture.error);
+    value.counters_available =
+        !status.resources_closed && capture.counters_available;
+    value.blocks = capture.blocks;
+    value.samples = capture.samples;
+    value.nonzero_samples = capture.nonzero_samples;
+    value.peak = capture.peak;
+    if (value.configured) {
+      value.hardware_rate = 48000;
+      value.hardware_channels = 2;
+      value.hardware_bits = 32;
+      value.normalized_rate = 48000;
+      value.normalized_channels = 1;
+      value.normalized_bits = 16;
+    }
+    *output = value;
     return RTC_CLIENT_OK;
   });
 }

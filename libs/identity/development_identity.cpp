@@ -143,7 +143,11 @@ DevelopmentIdentity::~DevelopmentIdentity() {
 IdentityResult DevelopmentIdentity::Fetch(
     const std::string& endpoint, const std::string& ca_file,
     const std::string& uid, const std::string& room, bool allow_plaintext,
-    const std::function<bool()>& cancelled) {
+    const std::function<bool()>& cancelled, std::chrono::milliseconds budget) {
+  if (budget.count() <= 0)
+    return {{}, IdentityError::kCancelled};
+  const long timeout =
+      static_cast<long>(std::min<std::int64_t>(5000, budget.count()));
   TransportOptions transport;
   transport.url = endpoint;
   transport.development_allow_ws = allow_plaintext;
@@ -174,8 +178,9 @@ IdentityResult DevelopmentIdentity::Fetch(
       curl_easy_setopt(curl, CURLOPT_PROXY, "") != CURLE_OK ||
       curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L) != CURLE_OK ||
       curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L) != CURLE_OK ||
-      curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 2000L) != CURLE_OK ||
-      curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 5000L) != CURLE_OK ||
+      curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS,
+                       std::min(2000L, timeout)) != CURLE_OK ||
+      curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, timeout) != CURLE_OK ||
       curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L) != CURLE_OK ||
       curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L) != CURLE_OK ||
       curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, Receive) != CURLE_OK ||

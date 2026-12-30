@@ -29,6 +29,12 @@ struct Workspace final {
   QAbstractButton* mute;
   QLabel *gain_value, *gain_state;
   QSlider* saved_gain;
+  QLineEdit* capture_identity = nullptr;
+  QComboBox* capture_device = nullptr;
+  QComboBox* room_capture_device = nullptr;
+  QLabel* capture_hint = nullptr;
+  QLabel* room_capture_hint = nullptr;
+  QAbstractButton* microphone = nullptr;
   QComboBox* authentication;
   QComboBox* media_preference;
   QLabel* media_mode;

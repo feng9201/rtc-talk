@@ -50,6 +50,23 @@ int main() {
         valid.substr(0, valid.size() - 1) +
         R"(,"audio_receive":{"device_identity":"explicit-output","channels":2,"gain":0.25}})");
     CHECK(audio.options && audio.options->audio_receive);
+    auto capture_options = *audio.options;
+    capture_options.audio_capture =
+        rtc_client::media::CaptureProfile{"hw:CARD=rockchipes83111,DEV=0", 1};
+    const auto capture_json = eng::EncodeSettings(capture_options);
+    CHECK(capture_json);
+    const auto capture_decoded = eng::DecodeSettings(*capture_json);
+    CHECK(capture_decoded.options && capture_decoded.options->audio_capture);
+    CHECK(capture_decoded.options->audio_capture->identity ==
+          capture_options.audio_capture->identity);
+    capture_options.audio_receive.reset();
+    CHECK(!eng::EncodeSettings(capture_options));
+    CHECK(
+        !eng::DecodeSettings(
+             valid.substr(0, valid.size() - 1) +
+             R"(,"audio_capture":{"device_identity":"hw:CARD=rockchipes83111,DEV=0"}})")
+             .options);
+
     CHECK(audio.options->audio_receive->identity == "explicit-output");
     auto video_options = *audio.options;
     video_options.video_receive =

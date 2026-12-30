@@ -12,6 +12,7 @@
 #include <chrono>
 #include <exception>
 #include <future>
+#include "capture_projection.h"
 #include "desktop/theme.h"
 #include "rtc_client/frontend/diagnostics.h"
 namespace rtc_client::ui {
@@ -24,6 +25,11 @@ class DiagnosticsPanel::Impl final {
     video_->setWordWrap(true);
     video_->setTextFormat(Qt::PlainText);
     layout->insertWidget(layout->count() - 1, video_);
+    capture_ = new QLabel(view.diagnostics);
+    capture_->setObjectName("diagnostics-capture");
+    capture_->setWordWrap(true);
+    capture_->setTextFormat(Qt::PlainText);
+    layout->insertWidget(layout->count() - 1, capture_);
     resources_ = new QLabel(view.diagnostics);
     resources_->setObjectName("diagnostics-resources");
     resources_->setWordWrap(true);
@@ -122,6 +128,7 @@ class DiagnosticsPanel::Impl final {
                           "未能确认导出成功，请检查目标目录及权限。"));
     }
     export_->setEnabled(!closing_ && !busy());
+    capture_->setText(CaptureSummary(state));
     const auto& v = state.video;
     const bool available =
         v.enabled && v.report_received && v.inbound_available;
@@ -147,7 +154,7 @@ class DiagnosticsPanel::Impl final {
   }
 
  private:
-  QLabel *video_, *resources_, *result_;
+  QLabel *video_, *capture_, *resources_, *result_;
   QPushButton* export_;
   QFileDialog* chooser_;
   frontend::FrontendSnapshot snapshot_;

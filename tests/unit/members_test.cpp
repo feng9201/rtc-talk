@@ -11,16 +11,49 @@ int main() {
   return TestMain([] {
     using Json = rtc_client::protocol::Json;
     rtc_client::engine::MemberRegistry registry;
+    rtc_client::engine::MemberRegistry restored;
+    restored.Begin("self", "RK");
+    CHECK(!restored.RestoreSelf({{"uid", "wrong"}}, true));
+    CHECK(restored.RestoreSelf({{"uid", "self"}, {"audio", {{"muted", true}}}},
+                               true));
+    CHECK(restored.Complete(Json::array()));
+    CHECK(restored.snapshot().members.front().muted == true);
+    restored.Begin("self", "RK");
+    CHECK(restored.RestoreSelf({{"uid", "self"}, {"audio", {{"muted", false}}}},
+                               false));
+    CHECK(restored.Complete(Json::array()));
+    CHECK(restored.snapshot().members.front().muted == true);
+    rtc_client::engine::MemberRegistry revoked;
+    revoked.Begin("self", "RK");
+    revoked.ServerTime(1000, std::chrono::steady_clock::now());
+    CHECK(revoked.Floor({{"holder", nullptr}}));
+    CHECK(revoked.Context(Json::object(),
+                          {{"holder", "self"}, {"expires_at", 60000}}));
+    CHECK(revoked.Complete(Json::array()));
+    CHECK(revoked.snapshot().has_floor == false);
+    CHECK(revoked.Floor({{"holder", "self"}, {"expires_at", 999}}));
+    CHECK(revoked.snapshot().has_floor == false);
     registry.Begin("self", "RK");
     CHECK(registry.Context({{"policy", {{"talk_mode", "moderated"}}}},
                            {{"holder", nullptr}}));
-    CHECK(registry.Floor({{"holder", "self"}}));
+    const auto sent = std::chrono::steady_clock::now();
+    registry.ServerTime(100000, sent);
+    CHECK(registry.Floor({{"holder", "self"}, {"expires_at", 102000}}));
+    CHECK(registry.Context(Json::object(), {{"holder", nullptr}}));
     CHECK(registry.Joined({{"uid", "early"}, {"display", "Early"}}));
     CHECK(registry.Left({{"uid", "gone"}}));
     CHECK(registry.Complete(Json::array(
         {{{"uid", "gone"}}, {{"uid", "other"}, {"display", "Other"}}})));
     auto snapshot = registry.snapshot();
     CHECK(snapshot.talk_mode == "moderated" && snapshot.has_floor == true);
+    CHECK(!registry.ExpireFloor(sent + std::chrono::milliseconds(1999)));
+    CHECK(registry.ExpireFloor(sent + std::chrono::seconds(2)));
+    CHECK(registry.snapshot().has_floor == false);
+    CHECK(registry.Floor({{"holder", "self"}}));
+    CHECK(registry.snapshot().has_floor == false);
+    CHECK(registry.Floor({{"holder", "self"}, {"expires_at", 103000}}));
+    registry.ServerTime(102000, sent);
+    CHECK(registry.ExpireFloor(sent + std::chrono::seconds(1)));
     CHECK(registry.Floor({{"holder", nullptr}}));
     CHECK(registry.snapshot().has_floor == false);
     CHECK(!registry.Floor({{"holder", 7}}));

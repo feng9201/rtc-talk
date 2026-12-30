@@ -41,6 +41,8 @@ class ReceiveWorker::Impl final {
   ~Impl() {
     {
       std::lock_guard<std::mutex> lock(mutex_);
+      if (cancelled_)
+        cancelled_->store(true);
       exiting_ = closing_ = true;
       accepting_ = false;
     }
@@ -70,6 +72,10 @@ class ReceiveWorker::Impl final {
             std::move(options), std::move(sdp), std::move(tracks),
             std::move(scene),   std::move(path)};
     try {
+      if (initialize) {
+        cancelled_ = std::make_shared<std::atomic<bool>>(false);
+        job.options.cancelled = cancelled_;
+      }
       queue_.push_back(std::move(job));
     } catch (...) {
       return std::nullopt;
@@ -88,6 +94,8 @@ class ReceiveWorker::Impl final {
     std::lock_guard<std::mutex> lock(mutex_);
     accepting_ = false;
     if (!closed_) {
+      if (cancelled_)
+        cancelled_->store(true);
       closing_ = true;
     }
     condition_.notify_one();
@@ -240,6 +248,7 @@ class ReceiveWorker::Impl final {
   std::condition_variable condition_;
   std::deque<Job> queue_;
   std::vector<ReceiveReply> replies_;
+  std::shared_ptr<std::atomic<bool>> cancelled_;
   std::thread thread_;
   std::uint64_t generation_ = 0;
   std::uint64_t next_job_ = 1;

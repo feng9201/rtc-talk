@@ -20,6 +20,7 @@
 #include "api/rtp_transceiver_interface.h"
 #include "api/video_codecs/video_decoder_factory_template.h"
 #include "api/video_codecs/video_decoder_factory_template_libvpx_vp8_adapter.h"
+#include "capture_device.h"
 #include "rtc_base/logging.h"
 #include "webrtc_output_inventory.h"
 namespace rtc_client::media {
@@ -91,9 +92,18 @@ ReceiveError WebRtcMediaHost::Initialize() {
       if (match < 0) {
         return ReceiveError::kDevice;
       }
-      output_ = webrtc::make_ref_counted<OutputOnlyDevice>(
-          real_, static_cast<std::uint16_t>(match), options_.output.channels,
-          options_.output.identity);
+      if (options_.capture) {
+        capture_ = webrtc::make_ref_counted<CaptureDevice>(
+            real_, static_cast<std::uint16_t>(match), options_.output.channels,
+            options_.output.identity, options_.capture->identity,
+            options_.capture_gate ? options_.capture_gate
+                                  : std::make_shared<MicrophoneGate>());
+        output_ = capture_;
+      } else {
+        output_ = webrtc::make_ref_counted<OutputOnlyDevice>(
+            real_, static_cast<std::uint16_t>(match), options_.output.channels,
+            options_.output.identity);
+      }
       return output_->Init() == 0 ? ReceiveError::kNone : ReceiveError::kDevice;
     } catch (...) {
       return ReceiveError::kInternal;
@@ -157,7 +167,8 @@ ReceiveError WebRtcMediaHost::SuspendVideo(bool suspended) {
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(750);
     while (!decode_gate_->drained()) {
-      if (std::chrono::steady_clock::now() >= deadline) {
+      if ((options_.cancelled && options_.cancelled->load()) ||
+          std::chrono::steady_clock::now() >= deadline) {
         for (const auto& pending : decode_gate_->Pending()) {
           std::fprintf(stderr, "rtc.decode.pause timeout path=%llu stage=%u\n",
                        static_cast<unsigned long long>(pending.first),
@@ -195,6 +206,10 @@ std::optional<std::uint64_t> WebRtcMediaHost::Attach(
     Detach(*path);
     throw;
   }
+  // M146 initializes its media engine on first Peer reference, not factory
+  // creation. Only now has RegisterAudioCallback supplied a live transport.
+  if (capture_)
+    worker_->BlockingCall([this] { capture_->StartRecording(); });
   return path;
 }
 bool WebRtcMediaHost::Select(std::uint64_t path) {
@@ -351,6 +366,11 @@ ReceiveError WebRtcMediaHost::SetOutputGain(double gain) {
   }
 }
 void WebRtcMediaHost::Cleanup() noexcept {
+  if (options_.capture_gate)
+    options_.capture_gate->Close();
+  // AudioTransport belongs to the factory. Quiesce input before destroying it.
+  if (worker_started_ && capture_)
+    worker_->BlockingCall([this] { capture_->StopRecording(); });
   while (!peers_.empty()) {
     Detach(peers_.begin()->first);
   }
@@ -371,6 +391,7 @@ void WebRtcMediaHost::Cleanup() noexcept {
         real_->StopPlayout();
         real_->Terminate();
       }
+      capture_ = nullptr;
       output_ = nullptr;
       real_ = nullptr;
     });

@@ -14,11 +14,16 @@ namespace rtc_client::engine {
 class MemberRegistry final {
  public:
   void Begin(std::string uid, std::string display);
+  bool RestoreSelf(const protocol::Json& peer, bool microphone_open);
   bool Complete(const protocol::Json& peers);
   bool Joined(const protocol::Json& peer);
   bool Left(const protocol::Json& data);
   bool Updated(const protocol::Json& data);
   bool Context(const protocol::Json& room, const protocol::Json& floor);
+  using Time = std::chrono::steady_clock::time_point;
+  void ResetServerTime() { sample_sent_.reset(); }
+  void ServerTime(std::int64_t epoch_ms, Time sent);
+  bool ExpireFloor(Time now);
   bool Floor(const protocol::Json& data);
   bool Levels(const protocol::Json& data);
   void ExpireLevels(std::chrono::steady_clock::time_point now =
@@ -40,6 +45,8 @@ class MemberRegistry final {
   std::vector<Event> pending_;
   bool joining_ = false;
   std::optional<bool> pending_floor_;
+  std::optional<Time> floor_deadline_, sample_sent_;
+  std::int64_t server_ms_ = 0;
   std::optional<std::chrono::steady_clock::time_point> levels_deadline_;
 };
 }  // namespace rtc_client::engine

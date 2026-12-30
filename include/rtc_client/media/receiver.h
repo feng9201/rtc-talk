@@ -1,15 +1,18 @@
 // Copyright (c) 2026 rtc-rk-win contributors.
 /** @file receiver.h
- *  @brief Typed internal receive-only media boundary, no SDK or protocol JSON.
+ *  @brief Typed media boundary with opt-in local capture, no SDK/protocol JSON.
  */
 #ifndef RTC_RK_CLIENT_MEDIA_RECEIVER_H_
 #define RTC_RK_CLIENT_MEDIA_RECEIVER_H_
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
 #include <vector>
+#include "rtc_client/domain/microphone_gate.h"
+#include "rtc_client/media/audio_capture.h"
 #include "rtc_client/media/peer_negotiation.h"
 #include "rtc_client/media/receive_statistics.h"
 #include "rtc_client/media/remote_track.h"
@@ -36,6 +39,10 @@ struct OutputProfile {
   unsigned channels = 2;  // This qualified RK receiver accepts stereo only.
   double gain = 0.25;     // Digital only. Never changes an ALSA mixer.
 };
+struct CaptureProfile {
+  std::string identity;  // Exact ALSA hardware identity; use stable CARD name.
+  unsigned channels = 1;
+};
 struct IceServer {
   std::vector<std::string> urls;
   std::string username;
@@ -46,6 +53,10 @@ struct ReceiverOptions {
   std::vector<IceServer> ice_servers;
   std::optional<WaylandCanvas> video = std::nullopt;
   std::uint64_t generation = 0;
+  std::optional<CaptureProfile> capture = std::nullopt;
+  std::shared_ptr<MicrophoneGate> capture_gate = nullptr;
+  // Per generation. Shared with the owner thread, never reset for a new job.
+  std::shared_ptr<const std::atomic<bool>> cancelled = nullptr;
 };
 struct OutputDevice {
   std::string identity;
@@ -69,6 +80,8 @@ struct ReceiveSnapshot {
   bool playing = false;
   bool recording = false;
   VideoReceiveStatus video;
+  CaptureSnapshot capture;
+  bool disconnected = false;
 };
 /** Cached control-plane view; closed only acknowledges actual destruction. */
 struct ReceiveStatus {
@@ -81,8 +94,9 @@ struct ReceiveStatus {
 
 bool ValidReceiverOptions(const ReceiverOptions& options) noexcept;
 
-/** All methods/destruction on the dedicated media owner thread. No capture,
- * local track or publisher exists. Snapshot states are not acoustic evidence.
+/** All methods/destruction on the dedicated media owner thread. Local capture
+ * is explicitly opt-in and gated; no local track or publisher exists yet.
+ * Snapshot states are not acoustic evidence.
  * This internal C++ ABI requires the same approved compiler/STL as the host.
  */
 class AudioReceiver {

@@ -27,7 +27,8 @@ namespace rtc_client::frontend {
 namespace gateway = client_gateway;
 class FrontendSession::Impl final {
  public:
-  explicit Impl(identity::DevelopmentIdentity& identity) : identity_(identity) {
+  Impl(identity::DevelopmentIdentity& identity, bool standalone)
+      : identity_(identity), standalone_(standalone) {
     state_.audio.resources_closed = 1;
   }
   ~Impl() {
@@ -141,9 +142,22 @@ class FrontendSession::Impl final {
   }
 
  private:
+  using Clock = std::chrono::steady_clock;
+  bool BudgetExpired() {
+    if (!recovery_deadline_ || Clock::now() < *recovery_deadline_)
+      return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    state_.recovery_exhausted = true;
+    state_.session.error = RTC_CLIENT_ERROR_TIMEOUT;
+    state_.session.phase = gateway::RuntimePhase::kFailed;
+    state_.startup_error = 0;
+    return true;
+  }
+  std::optional<Clock::time_point> recovery_deadline_;
   bool Execute(StartRequest& request,
                std::optional<engine::SessionEngineOptions>& prepared,
-               RecoveryPolicy& recovery) {
+               RecoveryPolicy& recovery,
+               std::unique_ptr<gateway::SessionRuntime>& runtime) {
     const auto policy = request.allow_plaintext
                             ? engine::SettingsPolicy::kDevelopmentPlaintext
                             : engine::SettingsPolicy::kProduction;
@@ -173,6 +187,9 @@ class FrontendSession::Impl final {
       std::lock_guard<std::mutex> lock(mutex_);
       if (state_.recovery_attempt != 0)
         prepared->audio_receive->gain = state_.output_gain;
+      state_.capture_identity = prepared->audio_capture
+                                    ? prepared->audio_capture->identity
+                                    : std::string{};
       state_.output_identity = prepared->audio_receive->identity;
       state_.output_gain = prepared->audio_receive->gain;
     }
@@ -184,6 +201,8 @@ class FrontendSession::Impl final {
     if (stopping_.load()) {
       return false;
     }
+    if (BudgetExpired())
+      return false;
     identity::IdentityResult authenticated;
     if (request.manual_credential) {
       if (request.manual_credential->expires_at <=
@@ -198,8 +217,18 @@ class FrontendSession::Impl final {
     } else {
       authenticated = identity_.Fetch(
           prepared->endpoint, prepared->ca_file, request.uid, request.room,
-          request.allow_plaintext, [this] { return stopping_.load(); });
+          request.allow_plaintext,
+          [this] {
+            return stopping_.load() ||
+                   (recovery_deadline_ && Clock::now() >= *recovery_deadline_);
+          },
+          recovery_deadline_
+              ? std::chrono::duration_cast<std::chrono::milliseconds>(
+                    *recovery_deadline_ - Clock::now())
+              : std::chrono::milliseconds(5000));
     }
+    if (BudgetExpired())
+      return false;
     if (!authenticated.credential) {
       if (!stopping_.load()) {
         CompleteStartup(2);
@@ -215,15 +244,21 @@ class FrontendSession::Impl final {
     if (stopping_.load()) {
       return false;
     }
-    auto runtime = gateway::SessionRuntime::Create(
-        *encoded, request.room, request.display, request.allow_plaintext);
+    if (!runtime)
+      runtime = gateway::SessionRuntime::Create(
+          *encoded, request.room, request.display, request.allow_plaintext,
+          request.automatic_recovery);
+    if (runtime && standalone_)
+      runtime->GuardProcessRelease(prepared->control.shutdown_timeout +
+                                   std::chrono::seconds(3));
     if (!runtime || !runtime->Start(*authenticated.credential)) {
       CompleteStartup(3);
       return false;
     }
     authenticated.credential.reset();
     while (!runtime->finished()) {
-      if (stopping_.load()) {
+      if (stopping_.load() ||
+          (recovery_deadline_ && Clock::now() >= *recovery_deadline_)) {
         runtime->RequestStop();
       }
       std::optional<double> gain;
@@ -271,9 +306,10 @@ class FrontendSession::Impl final {
         }
       }
       runtime->Tick();
-      if (runtime->status().phase == gateway::RuntimePhase::kRunning)
-        recovery.Running(std::chrono::steady_clock::now());
-      else
+      if (runtime->status().phase == gateway::RuntimePhase::kRunning) {
+        recovery_deadline_.reset();
+        recovery.Running(Clock::now());
+      } else
         recovery.Disconnected();
       {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -287,6 +323,7 @@ class FrontendSession::Impl final {
         state_.media_mode = runtime->media_mode();
         state_.media_transition = runtime->media_transition();
         state_.audio = runtime->audio_status();
+        state_.capture = runtime->capture_status();
         state_.statistics = runtime->audio_statistics();
         state_.video = runtime->video_status();
         state_.members = runtime->members();
@@ -295,13 +332,26 @@ class FrontendSession::Impl final {
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     const auto result = runtime->status();
-    runtime.reset();  // No new attempt before real media/transport destruction.
+    if (!stopping_.load() &&
+        (result.error == RTC_CLIENT_ERROR_NONE ||
+         RecoveryPolicy::Transient(result.error)) &&
+        BudgetExpired())
+      return false;
+    // Keep the engine and its in-memory session binding across attempts.
+    // The owner destroys it on cancellation, terminal failure or exhaustion.
     return RecoveryPolicy::Transient(result.error) &&
            result.cleanup_error == 0 && result.transport_closed;
   }
   void ClearMediaLocked() {
-    state_.audio = {};
-    state_.audio.resources_closed = 1;
+    // The existing media owner may still be alive during signaling recovery.
+    if (state_.audio.resources_closed) {
+      state_.audio = {};
+      const auto capture_error = state_.capture.error;
+      state_.capture = {};
+      state_.capture.error = capture_error;
+      state_.capture.resources_closed = 1;
+      state_.audio.resources_closed = 1;
+    }
     state_.media_mode = {};
     state_.media_transition = {};
     state_.statistics = {};
@@ -349,18 +399,30 @@ class FrontendSession::Impl final {
     return true;
   }
   void ExecuteRecovering(StartRequest& request) {
+    recovery_deadline_.reset();
     RecoveryPolicy recovery;
     std::optional<engine::SessionEngineOptions> prepared;
     std::minstd_rand random(static_cast<unsigned>(
         std::chrono::steady_clock::now().time_since_epoch().count()));
-    while (Execute(request, prepared, recovery)) {
+    std::unique_ptr<gateway::SessionRuntime> runtime;
+    while (Execute(request, prepared, recovery, runtime)) {
       if (stopping_.load() || !request.automatic_recovery)
         return;
-      const auto delay = recovery.Next(random());
+      if (runtime && !recovery_deadline_)
+        recovery_deadline_ = runtime->recovery_deadline();
+      if (BudgetExpired())
+        return;
+      auto delay = recovery.Next(random());
       if (!delay) {
         std::lock_guard<std::mutex> lock(mutex_);
         state_.recovery_exhausted = true;
         return;
+      }
+      if (recovery_deadline_) {
+        const auto remaining =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                *recovery_deadline_ - Clock::now());
+        *delay = std::min(*delay, remaining / 2);
       }
       if (!WaitRecovery(*delay, recovery.attempt()))
         return;
@@ -400,6 +462,10 @@ class FrontendSession::Impl final {
         gain_request_.reset();
       }
       state_.session.gain_pending = false;
+      const auto capture_error = state_.capture.error;
+      state_.capture = {};
+      state_.capture.error = capture_error;
+      state_.capture.resources_closed = 1;
       state_.audio.resources_closed = 1;
       state_.audio.playing = state_.audio.recording =
           state_.audio.audio_tracks = 0;
@@ -419,6 +485,7 @@ class FrontendSession::Impl final {
     }
   }
   identity::DevelopmentIdentity& identity_;
+  const bool standalone_;
   mutable std::mutex mutex_;
   std::condition_variable condition_;
   std::optional<StartRequest> request_;
@@ -433,9 +500,9 @@ class FrontendSession::Impl final {
   std::thread thread_;
 };
 std::unique_ptr<FrontendSession> FrontendSession::Create(
-    identity::DevelopmentIdentity& identity) {
+    identity::DevelopmentIdentity& identity, bool standalone) {
   try {
-    auto impl = std::make_unique<Impl>(identity);
+    auto impl = std::make_unique<Impl>(identity, standalone);
     impl->Launch();
     return std::unique_ptr<FrontendSession>(
         new FrontendSession(std::move(impl)));

@@ -1,0 +1,9 @@
+{
+  "name": "miniaudio",
+  "version": "0.11.21",
+  "upstream": "https://github.com/mackron/miniaudio/tree/0.11.21",
+  "archive_sha512": "0c67ff7d9112409fea5af7756c1bc14bca4acfa45a97896ea339cdab228ac3dcc843c492e6da9dc75d4cd6f6b795ee80fe3ad9c4c746d7db691b1216f86e456d",
+  "header_sha256": "6b2029714f8634c4d7c70cc042f45074e0565766113fc064f20cd27c986be9c9",
+  "license": "MIT-0 OR Unlicense",
+  "source": "Official source archive from existing vcpkg download cache; checksum verified against its portfile. No business project build artifact."
+}

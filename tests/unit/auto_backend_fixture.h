@@ -14,6 +14,7 @@
 namespace auto_fixture {
 namespace media = rtc_client::media;
 struct State {
+  std::atomic<bool> network_failure{false};
   int next = 0, owner = 0, audible = 0, pools = 0;
   bool paused = false, fail_answer = false, scene = false;
   std::atomic<int> retired{0}, live{0}, pauses{0};
@@ -99,7 +100,9 @@ class Path final : public media::MediaPath {
   }
   media::ReceiveSnapshot snapshot() override {
     media::ReceiveSnapshot result;
-    result.connected = remote_;
+    result.connected = remote_ && !state_->network_failure;
+    if (state_->network_failure)
+      result.error = media::ReceiveError::kNetwork;
     result.playing = state_->audible == id_;
     result.video.enabled = true;
     return result;

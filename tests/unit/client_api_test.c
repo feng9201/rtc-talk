@@ -220,6 +220,17 @@ int main(void) {
   CHECK_C(audio.value.recording == 0 && audio.value.error == 0);
   CHECK_C(rtc_client_v1_audio_snapshot(NULL, &audio.value) ==
           RTC_CLIENT_INVALID_ARGUMENT);
+  rtc_client_capture_snapshot_v1 capture = {0};
+  CHECK_C(rtc_client_v1_capture_snapshot(client, &capture) ==
+          RTC_CLIENT_ABI_MISMATCH);
+  capture.struct_size = sizeof(capture);
+  capture.abi_version = RTC_CLIENT_ABI_V1;
+  CHECK_C(rtc_client_v1_capture_snapshot(client, &capture) == RTC_CLIENT_OK);
+  CHECK_C(capture.configured == 0 && capture.recording == 0 &&
+          capture.resources_closed == 1);
+  CHECK_C(capture.transmit_enabled == 0 && capture.blocks == 0);
+  CHECK_C(rtc_client_v1_capture_snapshot(NULL, &capture) ==
+          RTC_CLIENT_INVALID_ARGUMENT);
   struct ExtendedAudioStatistics {
     rtc_client_audio_statistics_v1 value;
     uint64_t guard;

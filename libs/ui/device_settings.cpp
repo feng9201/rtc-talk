@@ -16,6 +16,7 @@
 #include <QSlider>
 #include <QVBoxLayout>
 #include <QVariant>
+#include "capture_projection.h"
 #include "desktop/theme.h"
 namespace rtc_client::ui {
 namespace {
@@ -84,12 +85,14 @@ class DeviceSettings::Impl final {
     notice_->setObjectName("device-notice");
     layout->addWidget(notice_);
     layout->addWidget(Text(surface, QStringLiteral("麦克风输入")));
-    auto* microphone = new QComboBox(surface);
+    microphone_ = new QComboBox(surface);
+    auto* microphone = microphone_;
     microphone->addItem(QStringLiteral("采集设备待确认 · 当前关闭"));
     microphone->setEnabled(false);
     layout->addWidget(microphone);
-    layout->addWidget(
-        Text(surface, QStringLiteral("当前不采集、不发送音频。")));
+    capture_hint_ = Text(surface, QStringLiteral("采集未启动；上行待接入。"));
+    capture_hint_->setObjectName("device-capture-status");
+    layout->addWidget(capture_hint_);
     result_ = Text(surface, {});
     result_->setObjectName("device-save-result");
     layout->addWidget(result_);
@@ -197,10 +200,14 @@ class DeviceSettings::Impl final {
             : missing ? QStringLiteral("已保存设备不在当前列表中，不会自动替换"
                                        "。请选择可用设备后保存。")
                       : QStringLiteral("保存默认设置不会打开设备或自动入房。"));
+    microphone_->setItemText(0, CaptureDeviceLabel(view_, state));
+    capture_hint_->setText(CaptureSummary(state));
     result_->setText(view_.config_message->text());
   }
 
  private:
+  QComboBox* microphone_;
+  QLabel* capture_hint_;
   Workspace& view_;
   QDialog* dialog_;
   QLabel *current_, *live_value_, *saved_value_, *inventory_, *notice_,

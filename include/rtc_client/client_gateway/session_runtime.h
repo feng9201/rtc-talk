@@ -46,8 +46,12 @@ class SessionRuntime final {
  public:
   static std::unique_ptr<SessionRuntime> Create(
       const std::string& settings_json, std::string room, std::string display,
-      bool allow_plaintext);
+      bool allow_plaintext, bool recoverable = false);
   ~SessionRuntime();
+  // Only for standalone executables. Embedded callers retain ownership.
+  void GuardProcessRelease(std::chrono::milliseconds budget) {
+    release_budget_ = budget;
+  }
   SessionRuntime(const SessionRuntime&) = delete;
   SessionRuntime& operator=(const SessionRuntime&) = delete;
   SessionRuntime(SessionRuntime&&) = delete;
@@ -61,11 +65,14 @@ class SessionRuntime final {
   rtc_client_media_mode_v1 media_mode() const;
   rtc_client_media_transition_v1 media_transition() const;
   rtc_client_audio_snapshot_v1 audio_status() const;
+  rtc_client_capture_snapshot_v1 capture_status() const;
   rtc_client_audio_statistics_v1 audio_statistics() const;
   application::MembersSnapshot members() const;
   rtc_client_video_snapshot_v1 video_status() const;
   bool SetVideoScene(const rtc_client_video_scene_v1& scene);
   bool finished() const;
+  std::optional<std::chrono::steady_clock::time_point> recovery_deadline()
+      const;
 
  private:
   struct Pending {
@@ -85,6 +92,9 @@ class SessionRuntime final {
   RuntimeStatus status_;
   Pending normal_;
   Pending shutdown_;
+  bool PauseForRetry(bool closed);
+  std::chrono::milliseconds release_budget_{0};
+  bool recoverable_ = false;
   bool stopping_ = false;
   double pending_gain_ = 0.25;
 };

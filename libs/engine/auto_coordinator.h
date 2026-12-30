@@ -35,6 +35,14 @@ class AutoCoordinator final {
   bool Reply(const media::ReceiveReply& reply, Time now);
   void Tick(Time now);
   void Stop();
+  bool MatchesPeer(const protocol::Json& view) const {
+    return view.contains("p2p") && p2p_.MatchesSession(view.at("p2p"));
+  }
+  bool CanRetain() const {
+    return step_ == Step::kStable && !job_ && !offer_ && !mode_request_ &&
+           !deferred_p2p_ && !deferred_sfu_ && !p2p_.video_invalidated() &&
+           fatal_ == application::ErrorCode::kNone;
+  }
   bool invalidated() const;
   bool needs_blank() const;
   void Blanked();

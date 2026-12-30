@@ -41,12 +41,14 @@ struct FrontendSnapshot {
   rtc_client_media_mode_v1 media_mode{};
   rtc_client_media_transition_v1 media_transition{};
   rtc_client_audio_snapshot_v1 audio{};
+  rtc_client_capture_snapshot_v1 capture{};
   rtc_client_audio_statistics_v1 statistics{};
   application::MembersSnapshot members;
   rtc_client_video_snapshot_v1 video{};
   std::uint32_t startup_error =
       0;  // 1 config, 2 auth, 3 runtime, 4 internal, 5 unsupported mode.
   std::string output_identity;
+  std::string capture_identity;
   double output_gain = 0;
   std::uint32_t recovery_attempt = 0, retry_in_ms = 0, recovery_error = 0;
   bool recovery_exhausted = false, credential_required = false;
@@ -59,7 +61,7 @@ struct FrontendSnapshot {
 class FrontendSession final {
  public:
   static std::unique_ptr<FrontendSession> Create(
-      identity::DevelopmentIdentity& identity);
+      identity::DevelopmentIdentity& identity, bool standalone = false);
   ~FrontendSession();
   FrontendSession(const FrontendSession&) = delete;
   FrontendSession& operator=(const FrontendSession&) = delete;

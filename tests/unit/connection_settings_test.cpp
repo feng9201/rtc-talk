@@ -23,8 +23,16 @@ int main() {
     CHECK(options.options);
     CHECK(engine::SaveSettings(filename, *options.options) ==
           engine::SettingsError::kNone);
+    auto with_capture = *options.options;
+    with_capture.audio_receive =
+        rtc_client::media::OutputProfile{"old-output", 2, 0.25};
+    with_capture.audio_capture =
+        rtc_client::media::CaptureProfile{"hw:CARD=rockchipes83111,DEV=0", 1};
+    CHECK(engine::SaveSettings(filename, with_capture) ==
+          engine::SettingsError::kNone);
     auto loaded = frontend::ReadConnectionSettings(filename, false);
     CHECK(loaded.error == frontend::ConfigurationError::kNone);
+    CHECK(loaded.settings.capture_identity == "hw:CARD=rockchipes83111,DEV=0");
     loaded.settings.audio_receive = true;
     loaded.settings.output_identity = "explicit-output";
     loaded.settings.gain = 0.2535;
@@ -34,6 +42,9 @@ int main() {
               .error == frontend::ConfigurationError::kNone);
     auto saved = engine::LoadSettings(filename);
     CHECK(saved.options && saved.options->tick_interval.count() == 37);
+    CHECK(saved.options->audio_capture &&
+          saved.options->audio_capture->identity ==
+              "hw:CARD=rockchipes83111,DEV=0");
     CHECK(saved.options->media_preference ==
           rtc_client::application::MediaPreference::kSfu);
     CHECK(frontend::ReadConnectionSettings(filename, false)

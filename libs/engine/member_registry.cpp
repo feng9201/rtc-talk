@@ -75,6 +75,7 @@ void MemberRegistry::Clear() {
   state_.talk_mode.clear();
   state_.has_floor.reset();
   pending_floor_.reset();
+  floor_deadline_.reset();
 }
 bool MemberRegistry::Apply(const Event& event,
                            std::vector<app::RoomMember>* members) {
@@ -119,12 +120,29 @@ bool MemberRegistry::Apply(const Event& event,
   members->push_back(event.member);
   return true;
 }
+bool MemberRegistry::RestoreSelf(const protocol::Json& peer,
+                                 bool microphone_open) {
+  app::RoomMember member;
+  if (!joining_ || !ReadPeer(peer, &member) || member.uid != self_.uid ||
+      !member.muted.has_value()) {
+    return false;
+  }
+  // A server snapshot cannot authorize local capture.
+  if (!microphone_open || *member.muted) {
+    member.muted = true;
+    member.speaking = false;
+  }
+  if (member.display.empty())
+    member.display = self_.display;
+  self_ = std::move(member);
+  return true;
+}
 bool MemberRegistry::Complete(const protocol::Json& peers) {
   if (!joining_ || !peers.is_array() || peers.size() > app::kMaxRoomMembers) {
     return false;
   }
   std::vector<app::RoomMember> members{self_};
-  std::set<std::string> identifiers;
+  std::set<std::string> identifiers{self_.uid};
   for (const auto& peer : peers) {
     app::RoomMember member;
     if (!ReadPeer(peer, &member) || !identifiers.insert(member.uid).second ||
@@ -138,6 +156,7 @@ bool MemberRegistry::Complete(const protocol::Json& peers) {
     }
   }
   state_.members = std::move(members);
+  ExpireFloor(std::chrono::steady_clock::now());
   if (pending_floor_)
     state_.has_floor = pending_floor_;
   pending_floor_.reset();
@@ -190,10 +209,43 @@ bool MemberRegistry::Context(const protocol::Json& room,
     if (mode != "free" && mode != "ptt" && mode != "moderated")
       return false;
   }
-  if (floor.is_object() && floor.contains("holder") && !Floor(floor))
+  // Notifications received while joining supersede the baseline, including
+  // an explicit revocation (optional false).
+  if (!pending_floor_ && floor.is_object() && floor.contains("holder") &&
+      !Floor(floor))
     return false;
   if (mode != state_.talk_mode) {
     state_.talk_mode = std::move(mode);
+    ++state_.revision;
+  }
+  return true;
+}
+void MemberRegistry::ServerTime(std::int64_t epoch_ms, Time sent) {
+  // Use the request send time so the round trip can only shorten a lease.
+  if (epoch_ms <= 0 || epoch_ms > 253402300799999LL)
+    return;
+  if (sample_sent_) {
+    const auto previous =
+        server_ms_ + std::chrono::duration_cast<std::chrono::milliseconds>(
+                         sent - *sample_sent_)
+                         .count();
+    if (epoch_ms <= previous)
+      return;
+    if (floor_deadline_)
+      *floor_deadline_ -= std::chrono::milliseconds(
+          std::min<std::int64_t>(3600000, epoch_ms - previous));
+  }
+  sample_sent_ = sent;
+  server_ms_ = epoch_ms;
+}
+bool MemberRegistry::ExpireFloor(Time now) {
+  if (!floor_deadline_ || now < *floor_deadline_)
+    return false;
+  floor_deadline_.reset();
+  if (joining_)
+    pending_floor_ = false;
+  else {
+    state_.has_floor = false;
     ++state_.revision;
   }
   return true;
@@ -210,8 +262,25 @@ bool MemberRegistry::Floor(const protocol::Json& data) {
     if (uid.empty() || uid.size() > 256 || uid.find('\0') != std::string::npos)
       return false;
   }
-  const bool owns =
-      holder->is_string() && holder->get_ref<const std::string&>() == self_.uid;
+  bool owns = false;
+  floor_deadline_.reset();
+  if (holder->is_string() &&
+      holder->get_ref<const std::string&>() == self_.uid && sample_sent_) {
+    const auto expiry = data.find("expires_at");
+    if (expiry != data.end() && expiry->is_number_integer()) {
+      const auto ms = expiry->get<std::int64_t>();
+      const auto now = std::chrono::steady_clock::now();
+      const auto estimated =
+          server_ms_ + std::chrono::duration_cast<std::chrono::milliseconds>(
+                           now - *sample_sent_)
+                           .count();
+      if (ms > estimated && ms <= estimated + 3600000) {
+        floor_deadline_ =
+            *sample_sent_ + std::chrono::milliseconds(ms - server_ms_);
+        owns = true;
+      }
+    }
+  }
   if (joining_)
     pending_floor_ = owns;
   else {

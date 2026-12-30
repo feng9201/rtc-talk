@@ -54,7 +54,7 @@ void RoomVideoBridge::Refresh(Workspace& view,
     suspended_ = false;
     scene_.reset();
     source_keys_ = {};
-    revision_ = 0;
+    revision_ = state.video.requested_revision;
     traced_views_ = 0;
   }
   const auto& video = state.video;
@@ -273,6 +273,7 @@ void RoomVideoBridge::Refresh(Workspace& view,
         tile->repaint();
       }
     }
+    revision_ = std::max(revision_, video.requested_revision);
     if (revision_ == std::numeric_limits<std::uint64_t>::max())
       return;
     desired.revision = revision_ + 1;

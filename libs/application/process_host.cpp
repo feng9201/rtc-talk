@@ -192,6 +192,9 @@ int Run(const Arguments& arguments) {
   auto runtime = gateway::SessionRuntime::Create(
       Encode(*settings.options), arguments.room, arguments.display,
       arguments.allow_plaintext);
+  if (runtime)
+    runtime->GuardProcessRelease(settings.options->control.shutdown_timeout +
+                                 std::chrono::seconds(3));
   if (!runtime || !runtime->Start(*authenticated.credential)) {
     std::fputs("rtc-talk: client initialization failed\n", stderr);
     return 6;

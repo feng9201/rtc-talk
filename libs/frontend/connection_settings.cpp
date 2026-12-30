@@ -16,6 +16,8 @@ ConnectionSettings Project(const engine::SessionEngineOptions& options) {
   result.media_preference = options.media_preference;
   result.ca_file = options.ca_file;
   result.audio_receive = options.audio_receive.has_value();
+  if (options.audio_capture)
+    result.capture_identity = options.audio_capture->identity;
   if (options.audio_receive) {
     result.output_identity = options.audio_receive->identity;
     result.gain = options.audio_receive->gain;
@@ -28,6 +30,9 @@ void Apply(engine::SessionEngineOptions& options,
   options.media_preference = settings.media_preference;
   options.ca_file = settings.ca_file;
   options.audio_receive.reset();
+  options.audio_capture.reset();
+  if (settings.audio_receive && !settings.capture_identity.empty())
+    options.audio_capture = media::CaptureProfile{settings.capture_identity, 1};
   if (settings.audio_receive) {
     options.audio_receive =
         media::OutputProfile{settings.output_identity, 2, settings.gain};

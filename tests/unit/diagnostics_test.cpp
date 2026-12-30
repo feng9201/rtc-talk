@@ -18,11 +18,13 @@ int main() {
   return TestMain([] {
     frontend::FrontendSnapshot state;
     state.output_identity = "secret-device";
+    state.capture_identity = "secret-input";
     const auto initial =
         nlohmann::json::parse(frontend::BuildDiagnosticReport(state));
     CHECK(initial["audio"]["packets"].is_null());
     CHECK(initial["video"]["inbound_packets"].is_null());
     CHECK(initial["members"].is_null());
+    CHECK(initial["capture"]["blocks"].is_null());
     state.audio.enabled = 1;
     state.audio.generation = 9;
     state.statistics.generation = 9;

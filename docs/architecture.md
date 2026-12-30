@@ -107,8 +107,14 @@ R2的P2P路径复用同一SDK宿主，Offer/Answer/ICE通过ReceiveWorker执行�
 
 ## 会话恢复所有权（ADR020）
 
-FrontendSession拥有一次用户工作流和有限恢复预算；SessionRuntime拥有单次认证连接、命令结果及关闭，旧实例析构屏障先于下一实例创建。RecoveryPolicy仅处理错误分类、退避/稳定期预算，不调用网络或SDK。GUI订阅FrontendSnapshot并提交带前端代际的scene/增益，不能驱动协议重放；权威成员与实际媒体模式从新会话重建，设备/canvas/模式偏好及最后实际增益来自冻结配置。公开C ABI保持单会话合同。
+会话端口按服务端时钟映射发言权期限，发布剩余恢复时间。FrontendSession 管理跨认证、连接、握手的总预算。独立 GUI 与 CLI 在最终句柄销毁时启用 ReleaseGuard，详见 [ADR020](adr/020-session-recovery.md)。可选输入故障只关闭上行门控，保留接收器，诊断与 GUI 独立显示采集错误。
+
+FrontendSession拥有一次用户工作流和有限恢复预算；SessionRuntime 在同一次用户操作内按顺序复用可恢复句柄，清理失败或传输尚未关闭时禁止重连。TalkSessionPort 在内存维护会话标识和入房确认状态，断线时关闭上行门控。稳定媒体可以保留，切换中或失效的媒体在重建前等待旧 worker 释放。RecoveryPolicy仅处理错误分类、退避/稳定期预算，不调用网络或SDK。GUI订阅FrontendSnapshot并提交带前端代际的scene/增益，不能驱动协议重放；权威成员与实际媒体模式取自恢复快照或新入房结果，设备/canvas/模式偏好及最后实际增益来自冻结配置。旧 C ABI 入口保持原行为，续接使用显式创建入口。
 
 ## 来源身份与渲染身份（ADR021）
 
 逻辑来源键为UID+source，传输绑定为MID+producer_id+UID，成员行键仍为UID。两路选择策略在SDK独立接收合同中，SDK适配只筛合法codec/方向并执行绑定；GUI为同成员camera和screen创建独立窗口，Render view ID不等于route下标。此三层身份分别处理，避免暂停、替换producer、route排序变化时串画面。既有MPP/DMA预算不变，新sink可使用公开VideoTrackSource接口请求一次关键帧，不把GUI几何刷新当成视频源重启。
+
+## 2026-12-09：显式本地采集
+
+新增独立AudioCapture（libs/audio），使用受控miniaudio进行原生ALSA S32采集/归一化；CaptureDevice只替换WebRTC的输入分支，播放仍由原ADM负责。Host在首个Peer完成SDK回调注册后启动唯一输入，停止先撤销门控和等待回调，再释放factory/设备。采集状态经Engine缓存→新增C ABI→Frontend→GUI投影，不由GUI操作SDK。音频发布、本地sender及房间听音仍未完成；见ADR022和采集验证。

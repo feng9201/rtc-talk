@@ -23,6 +23,11 @@ bool ValidReceiverOptions(const ReceiverOptions& options) noexcept {
       options.output.gain > 1 || options.ice_servers.size() > 16) {
     return false;
   }
+  if (options.capture && (!Text(options.capture->identity, 256) ||
+                          options.capture->identity == "default" ||
+                          options.capture->channels != 1)) {
+    return false;
+  }
   if (options.video &&
       (options.generation == 0 || options.video->width <= 0 ||
        options.video->height <= 0 || options.video->width > 8192 ||

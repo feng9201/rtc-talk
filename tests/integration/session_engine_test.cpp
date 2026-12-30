@@ -62,10 +62,23 @@ using std::chrono_literals::operator""ms;
 using std::chrono_literals::operator""s;
 
 namespace {
+enum class ResumeCase {
+  kExpired,
+  kMatch,
+  kMissing,
+  kWrong,
+  kLostJoin,
+  kSilentJoin,
+  kShortTtl,
+  kNotJoined
+};
 struct Behavior {
+  ResumeCase resume = ResumeCase::kExpired;
   std::string join_mode = "sfu";
   bool expect_sfu_policy = false;
   bool sfu_only_media = false;
+  bool lose_first_resume = false;
+  bool ping_failures = false;
   int mode_shape = 0;
   bool p2p = false;
   bool auto_cycle = false;
@@ -142,6 +155,8 @@ class LoopbackServer final {
         std::lock_guard<std::mutex> lock(mutex_);
         CHECK(decoded->ok && decoded->data.at("sdp") == "sfu-answer");
         methods_.push_back(decoded->id);
+        if (decoded->id.rfind("ice-", 0) == 0)
+          methods_.push_back("ice.answer");
         return;
       }
       if (behavior_.offer_before_join &&
@@ -250,7 +265,8 @@ class LoopbackServer final {
     options.ca_file = tls_.CaFile();
     options.development_allow_ws =
         !std::is_same_v<Config, websocketpp::config::asio_tls>;
-    options.control.action_timeout = 500ms;
+    options.control.action_timeout =
+        behavior_.resume == ResumeCase::kShortTtl ? 8000ms : 500ms;
     options.control.shutdown_timeout = 1200ms;
     return options;
   }
@@ -259,11 +275,16 @@ class LoopbackServer final {
     return static_cast<unsigned>(
         std::count(methods_.begin(), methods_.end(), method));
   }
-  void Disconnect() {
-    asio::post(io_, [this] {
+  void Disconnect(unsigned short code = 1001, bool notify = false) {
+    asio::post(io_, [this, code, notify] {
+      if (notify)
+        server_.send(peer_handle_,
+                     protocol::Notification(
+                         "session.kicked",
+                         {{"reason", code == 4003 ? "kicked" : "replaced"}}),
+                     websocketpp::frame::opcode::text);
       websocketpp::lib::error_code error;
-      server_.close(peer_handle_, websocketpp::close::status::going_away,
-                    "client recovery fixture", error);
+      server_.close(peer_handle_, code, "client recovery fixture", error);
       CHECK(!error);
     });
   }
@@ -366,11 +387,15 @@ class LoopbackServer final {
     std::lock_guard<std::mutex> lock(mutex_);
     methods_.push_back(request.method);
     if (request.method == "sfu.restartIce") {
-      CHECK(behavior_.auto_cycle && request.data.at("pc") == "recv");
+      CHECK((behavior_.auto_cycle || behavior_.sfu_only_media) &&
+            request.data.at("pc") == "recv");
       Send(handle, request, Json::object());
       server_.send(handle,
                    protocol::Request(
-                       "auto-offer", "sfu.offer",
+                       behavior_.sfu_only_media
+                           ? "ice-" + std::to_string(methods_.size())
+                           : "auto-offer",
+                       "sfu.offer",
                        {{"sdp", "sfu-offer"}, {"consumers", Json::array()}}),
                    websocketpp::frame::opcode::text);
       return;
@@ -388,13 +413,42 @@ class LoopbackServer final {
         CHECK(request.data.at("caps").at("video").at("codecs") ==
               Json::array({{{"name", "h264"}, {"hw", false}}}));
       }
+      if (request.data.contains("resume")) {
+        CHECK(request.data.at("resume").at("session_id") == "fixture-session");
+        methods_.push_back("resume");
+        if (behavior_.resume == ResumeCase::kShortTtl)
+          return;
+        if (behavior_.lose_first_resume &&
+            std::count(methods_.begin(), methods_.end(), "resume") == 1)
+          return;
+        if (behavior_.resume != ResumeCase::kExpired) {
+          peer_handle_ = handle;
+          Json result{{"session_id", "fixture-session"},
+                      {"uid", "fixture-user"},
+                      {"heartbeat_interval", 1},
+                      {"resumed", true}};
+          if (behavior_.resume != ResumeCase::kMissing &&
+              behavior_.resume != ResumeCase::kNotJoined)
+            result["room"] = {
+                {"room",
+                 {{"room_id",
+                   behavior_.resume == ResumeCase::kWrong ? "wrong" : room_}}},
+                {"media_mode", "sfu"},
+                {"peers", Json::array({{{"uid", "resumed-peer"}}})}};
+          Send(handle, request, result);
+          return;
+        }
+      }
       if (!behavior_.hold_hello) {
         Send(handle, request,
-             behavior_.invalid_hello ? Json{{"session_id", 7}}
-                                     : Json{{"session_id", "fixture-session"},
-                                            {"uid", "fixture-user"},
-                                            {"heartbeat_interval", 1},
-                                            {"resumed", false}});
+             behavior_.invalid_hello
+                 ? Json{{"session_id", 7}}
+                 : Json{{"session_id", "fixture-session"},
+                        {"uid", "fixture-user"},
+                        {"heartbeat_interval", 1},
+                        {"resume_ttl",
+                         behavior_.resume == ResumeCase::kShortTtl ? 2 : 60},
+                        {"resumed", false}});
       }
     } else if (request.method == "room.join") {
       peer_handle_ = handle;
@@ -418,6 +472,16 @@ class LoopbackServer final {
         return;
       }
       member_ = true;
+      if (behavior_.resume == ResumeCase::kSilentJoin &&
+          std::count(methods_.begin(), methods_.end(), "room.join") == 1)
+        return;
+      if ((behavior_.resume == ResumeCase::kLostJoin ||
+           behavior_.resume == ResumeCase::kNotJoined) &&
+          std::count(methods_.begin(), methods_.end(), "room.join") == 1) {
+        server_.close(handle, websocketpp::close::status::going_away,
+                      "lost response");
+        return;
+      }
       if (behavior_.p2p) {
         if (behavior_.p2p_early && !behavior_.p2p_solo) {
           RemoteP2p(handle);
@@ -550,6 +614,18 @@ class LoopbackServer final {
         Send(handle, request, Json::object());
       }
     } else {
+      if (request.method == "session.ping" && behavior_.ping_failures) {
+        const auto count =
+            std::count(methods_.begin(), methods_.end(), "session.ping");
+        if (count == 1)
+          return;  // Let the production RPC deadline expire.
+        if (count != 2) {
+          server_.send(handle,
+                       protocol::Failure(request.id, count == 4 ? 480 : 504),
+                       websocketpp::frame::opcode::text);
+          return;
+        }
+      }
       CHECK(request.method == "session.ping" ||
             request.method == "room.subscribeLevels");
       Send(handle, request, Json::object());
@@ -730,12 +806,16 @@ void CheckFrontendSession() {
 
 template <typename Config = websocketpp::config::asio>
 void CheckFrontendRecovery(bool cancel, bool manual_expired = false,
-                           bool continuous_failure = false) {
+                           bool continuous_failure = false,
+                           unsigned short code = 1001,
+                           ResumeCase resume = ResumeCase::kExpired,
+                           bool notify = false) {
   namespace frontend = rtc_client::frontend;
   namespace gateway = rtc_client::client_gateway;
   auto identity = rtc_client::identity::DevelopmentIdentity::Create();
   CHECK(identity);
   Behavior behavior;
+  behavior.resume = resume;
   behavior.drop_on_join = continuous_failure;
   LoopbackServer<Config> server(behavior);
   char directory[] = "/tmp/rtc-recovery-XXXXXX";
@@ -759,7 +839,8 @@ void CheckFrontendRecovery(bool cancel, bool manual_expired = false,
         rtc_client::identity::Credential{"fixture-token", expiry};
   }
   CHECK(session->Start(request));
-  if (!continuous_failure) {
+  if (!continuous_failure && resume != ResumeCase::kSilentJoin &&
+      resume != ResumeCase::kLostJoin && resume != ResumeCase::kNotJoined) {
     WaitUntil([&] {
       return session->snapshot().session.phase ==
              gateway::RuntimePhase::kRunning;
@@ -773,7 +854,19 @@ void CheckFrontendRecovery(bool cancel, bool manual_expired = false,
       std::ofstream output(config);
       output << "invalid external replacement";
     }
-    server.Disconnect();
+    server.Disconnect(code, notify);
+    if (code == 4001 || code == 4003) {
+      WaitUntil([&] {
+        return session->snapshot().phase == frontend::FrontendPhase::kFinished;
+      });
+      CHECK(session->snapshot().session.error ==
+            static_cast<unsigned>(code == 4001 ? RTC_CLIENT_ERROR_UNAUTHORIZED
+                                               : RTC_CLIENT_ERROR_FORBIDDEN));
+      CHECK(server.Count("room.join") == 1 && server.Count("dev.token") == 1);
+      session.reset();
+      CHECK(unlink(config.c_str()) == 0 && rmdir(directory) == 0);
+      return;
+    }
   }
   WaitUntil([&] {
     return session->snapshot().phase == frontend::FrontendPhase::kRecovering;
@@ -782,7 +875,20 @@ void CheckFrontendRecovery(bool cancel, bool manual_expired = false,
   CHECK(waiting.audio.resources_closed && !waiting.members.ready &&
         !waiting.video.enabled);
   CHECK(waiting.recovery_attempt == 1);
-  if (cancel) {
+  if (resume == ResumeCase::kShortTtl) {
+    const auto start = Clock::now();
+    CHECK(session->RetryNow());
+    WaitUntil(
+        [&] {
+          return session->snapshot().phase ==
+                 frontend::FrontendPhase::kFinished;
+        },
+        3500ms);
+    CHECK(Clock::now() - start >= 1500ms);
+    CHECK(session->snapshot().recovery_exhausted);
+    CHECK(session->snapshot().session.error == RTC_CLIENT_ERROR_TIMEOUT);
+    CHECK(server.Count("room.join") == 1 && server.Count("resume") == 1);
+  } else if (cancel) {
     session->Stop();
     CHECK(!session->RetryNow());
     WaitUntil([&] {
@@ -797,6 +903,13 @@ void CheckFrontendRecovery(bool cancel, bool manual_expired = false,
     CHECK(session->snapshot().credential_required);
     CHECK(session->snapshot().session.error == RTC_CLIENT_ERROR_UNAUTHORIZED);
     CHECK(server.Count("room.join") == 1);
+  } else if (resume == ResumeCase::kMissing || resume == ResumeCase::kWrong) {
+    CHECK(session->RetryNow());
+    WaitUntil([&] {
+      return session->snapshot().phase == frontend::FrontendPhase::kFinished;
+    });
+    CHECK(session->snapshot().session.error == RTC_CLIENT_ERROR_FORBIDDEN);
+    CHECK(server.Count("resume") == 1 && server.Count("room.join") == 1);
   } else if (continuous_failure) {
     WaitUntil(
         [&] {
@@ -815,7 +928,15 @@ void CheckFrontendRecovery(bool cancel, bool manual_expired = false,
              session->snapshot().session.phase ==
                  gateway::RuntimePhase::kRunning;
     });
-    CHECK(server.Count("room.join") == 2 && server.Count("dev.token") == 2);
+    const bool restored = resume == ResumeCase::kMatch ||
+                          resume == ResumeCase::kLostJoin ||
+                          resume == ResumeCase::kSilentJoin;
+    CHECK(!server.Saw("room.leave") && !server.Saw("session.bye"));
+    CHECK(server.Count("resume") == 1);
+    CHECK(server.Count("room.join") == (restored ? 1u : 2u) &&
+          server.Count("dev.token") == 2);
+    if (restored)
+      CHECK(session->snapshot().members.members.back().uid == "resumed-peer");
     CHECK(session->snapshot().members.ready);
     CHECK(!session->SetOutputGain(
         0.5, 1));  // An old frontend event cannot cross recovery.
@@ -827,6 +948,27 @@ void CheckFrontendRecovery(bool cancel, bool manual_expired = false,
   CHECK(unlink(config.c_str()) == 0 && rmdir(directory) == 0);
 }
 
+void CheckHeartbeatBudget() {
+  Behavior behavior;
+  behavior.ping_failures = true;
+  LoopbackServer<websocketpp::config::asio> server(behavior);
+  const auto options = server.options();
+  auto engine = eng::SessionEngine::Create(
+      options, std::make_shared<Credentials>(options.endpoint));
+  CHECK(engine);
+  CHECK(Finish(*engine,
+               Submit(*engine, app::Connect{options.endpoint}).operation_id)
+            .error == app::ErrorCode::kNone);
+  CHECK(
+      Finish(*engine,
+             Submit(*engine, app::JoinRoom{"fixture-room", "RK"}).operation_id)
+          .error == app::ErrorCode::kNone);
+  WaitUntil(
+      [&] { return engine->snapshot().phase == app::SessionPhase::kFailed; },
+      11s);
+  CHECK(server.Count("session.ping") == 4 && server.Count("room.join") == 1);
+  CHECK(engine->snapshot().last_error == app::ErrorCode::kNetwork);
+}
 void CheckReceiveWorkflow() {
   namespace media = rtc_client::media;
   class Receiver final : public media::AudioReceiver {
@@ -866,6 +1008,8 @@ void CheckReceiveWorkflow() {
       media::ReceiveSnapshot value;
       value.video.enabled = true;
       value.video.scene_revision = scene_revision_;
+      value.capture.error = media::CaptureError::kFormat;
+      value.playing = true;
       return value;
     }
 
@@ -932,9 +1076,14 @@ void CheckReceiveWorkflow() {
   CHECK(engine->audio_status().enabled);
   CHECK(engine->audio_status().answers == 1);
   CHECK(!engine->audio_status().resources_closed);
+  CHECK(engine->audio_status().backend.playing &&
+        engine->audio_status().backend.capture.error ==
+            media::CaptureError::kFormat);
   CHECK(Finish(*engine, Submit(*engine, app::LeaveRoom{}).operation_id).error ==
         app::ErrorCode::kNone);
   CHECK(engine->audio_status().resources_closed && destroyed.load());
+  CHECK(engine->audio_status().backend.capture.error ==
+        media::CaptureError::kFormat);
   destroyed.store(false);
   CHECK(
       Finish(*engine,
@@ -1400,16 +1549,20 @@ void CheckP2pRoom(bool offerer, bool early, bool solo, bool conflict,
   CHECK(state->alive == 0);
 }
 
-void CheckAutoCycle(bool offerer, bool sfu_only = false) {
+void CheckAutoCycle(bool offerer, bool sfu_only = false,
+                    bool offline_switch = false) {
   Behavior behavior;
   behavior.p2p = behavior.p2p_solo = behavior.auto_cycle = !sfu_only;
   behavior.expect_sfu_policy = behavior.sfu_only_media = sfu_only;
+  behavior.resume = ResumeCase::kMatch;
+  behavior.lose_first_resume = offline_switch;
   behavior.p2p_offerer = offerer;
   LoopbackServer<websocketpp::config::asio> server(behavior);
   auto options = server.options();
   options.audio_receive =
       rtc_client::media::OutputProfile{"qualified", 2, 0.25};
   options.automatic_media = true;
+  options.resume_session = true;
   options.media_preference =
       sfu_only ? app::MediaPreference::kSfu : app::MediaPreference::kAuto;
   auto state = std::make_shared<auto_fixture::State>();
@@ -1444,6 +1597,49 @@ void CheckAutoCycle(bool offerer, bool sfu_only = false) {
       CHECK(engine->media_mode().actual == app::MediaMode::kSfu &&
             engine->media_mode().phase == 0);
     }
+    server.Disconnect();
+    WaitUntil(
+        [&] { return engine->snapshot().phase == app::SessionPhase::kFailed; });
+    CHECK(Finish(*engine,
+                 Submit(*engine, app::Connect{options.endpoint}).operation_id)
+              .error == app::ErrorCode::kNone);
+    CHECK(Finish(
+              *engine,
+              Submit(*engine, app::JoinRoom{"fixture-room", "RK"}).operation_id)
+              .error == app::ErrorCode::kNone);
+    CHECK(server.Count("room.join") == 1 && server.Count("resume") == 1);
+    CHECK(state->live == 1 && state->next == 1);
+    state->network_failure = true;
+    WaitUntil([&] { return server.Saw("sfu.restartIce"); });
+    state->network_failure = false;
+    WaitUntil([&] {
+      return server.Saw("ice.answer") &&
+             engine->audio_status().backend.connected &&
+             engine->audio_status().backend.error ==
+                 rtc_client::media::ReceiveError::kNone;
+    });
+    CHECK(engine->snapshot().phase == app::SessionPhase::kJoined);
+    CHECK(server.Count("sfu.restartIce") == 1 &&
+          server.Count("room.join") == 1);
+    // Successful RPC + SDP exchange alone must not clear a failed ICE state.
+    state->network_failure = true;
+    WaitUntil(
+        [&] { return engine->snapshot().phase == app::SessionPhase::kFailed; });
+    CHECK(engine->snapshot().last_error == app::ErrorCode::kNetwork);
+    CHECK(server.Count("sfu.restartIce") == 2);
+    CHECK(server.Count("ice.answer") == 2);
+    CHECK(state->live == 1);
+    state->network_failure = false;
+    CHECK(Finish(*engine,
+                 Submit(*engine, app::Connect{options.endpoint}).operation_id)
+              .error == app::ErrorCode::kNone);
+    CHECK(Finish(
+              *engine,
+              Submit(*engine, app::JoinRoom{"fixture-room", "RK"}).operation_id)
+              .error == app::ErrorCode::kNone);
+    WaitUntil([&] { return engine->audio_status().backend.connected; });
+    CHECK(server.Count("room.join") == 1 && server.Count("resume") == 2 &&
+          state->next == 1);
   } else {
     server.StartP2p();
     WaitUntil([&] {
@@ -1452,8 +1648,30 @@ void CheckAutoCycle(bool offerer, bool sfu_only = false) {
     });
     CHECK(engine->media_mode().automatic_supported &&
           server.Saw("p2p.connected"));
-    server.SwitchToSfu();
-    WaitUntil([&] { return server.Saw("auto.sfu-ready"); });
+    if (offline_switch) {
+      server.Disconnect();
+      WaitUntil([&] {
+        return engine->snapshot().phase == app::SessionPhase::kFailed;
+      });
+      CHECK(Finish(*engine,
+                   Submit(*engine, app::Connect{options.endpoint}).operation_id)
+                .error == app::ErrorCode::kTimeout);
+      CHECK(!server.Saw("session.bye") && state->live > 0);
+      CHECK(Finish(*engine,
+                   Submit(*engine, app::Connect{options.endpoint}).operation_id)
+                .error == app::ErrorCode::kNone);
+      CHECK(Finish(*engine, Submit(*engine, app::JoinRoom{"fixture-room", "RK"})
+                                .operation_id)
+                .error == app::ErrorCode::kNone);
+      CHECK(server.Count("room.join") == 1 && server.Count("resume") == 2);
+      WaitUntil([&] {
+        return engine->media_mode().actual == app::MediaMode::kSfu &&
+               engine->media_mode().phase == 0 && server.Saw("auto.sfu-answer");
+      });
+    } else {
+      server.SwitchToSfu();
+      WaitUntil([&] { return server.Saw("auto.sfu-ready"); });
+    }
     CHECK(server.Saw("auto.sfu-answer"));
     CHECK(engine->media_mode().actual == app::MediaMode::kSfu);
   }
@@ -2144,12 +2362,25 @@ int main(int argc, char** argv) {
   }
   if (argc == 2 && std::string(argv[1]) == "--application-tests") {
     return TestMain([] {
+      CheckHeartbeatBudget();
       CheckFrontendSession();
+      for (auto scenario :
+           {ResumeCase::kShortTtl, ResumeCase::kMatch, ResumeCase::kMissing,
+            ResumeCase::kWrong, ResumeCase::kLostJoin, ResumeCase::kSilentJoin,
+            ResumeCase::kNotJoined})
+        CheckFrontendRecovery(false, false, false, 1001, scenario);
+      CheckFrontendRecovery(false, false, false, 4001);
+      CheckFrontendRecovery(false, false, false, 4003);
+      for (const auto code : {4001, 4003})
+        CheckFrontendRecovery(false, false, false, code, ResumeCase::kExpired,
+                              true);
       CheckFrontendRecovery(false);
       CheckFrontendRecovery<websocketpp::config::asio_tls>(false);
       CheckFrontendRecovery(true);
       CheckFrontendRecovery(false, true);
       CheckFrontendRecovery(false, false, true);
+      CheckAutoCycle(false, true);
+      CheckAutoCycle(false, false, true);
       CheckDevelopmentIdentity();
       CheckSessionRuntime();
       CheckRuntimeEdges();
@@ -2161,7 +2392,6 @@ int main(int argc, char** argv) {
   return TestMain([] {
     CheckAutoCycle(true);
     CheckAutoCycle(false);
-    CheckAutoCycle(false, true);
     CheckP2pRoom(false, true, false, false);
     CheckP2pRoom(true, false, false, false);
     CheckP2pRoom(true, false, true, false);

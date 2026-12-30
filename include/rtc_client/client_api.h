@@ -246,6 +246,20 @@ rtc_client_status rtc_client_v1_member_details(
  */
 rtc_client_status rtc_client_v1_members(rtc_client_v1* client,
                                         rtc_client_members_v1* output);
+/* Cached local capture only; counters are normalized PCM, never RTP evidence.
+ * Configuring capture does not enable transmitting microphone audio. */
+typedef struct rtc_client_capture_snapshot_v1 {
+  uint32_t struct_size, abi_version;
+  uint64_t generation;
+  uint32_t configured, recording, resources_closed, error;
+  uint64_t blocks, samples, nonzero_samples;
+  uint32_t peak, hardware_rate, hardware_channels, hardware_bits;
+  uint32_t normalized_rate, normalized_channels, normalized_bits;
+  uint32_t transmit_enabled, counters_available;
+} rtc_client_capture_snapshot_v1;
+rtc_client_status rtc_client_v1_capture_snapshot(
+    rtc_client_v1* client, rtc_client_capture_snapshot_v1* output);
+
 #define RTC_CLIENT_OUTPUT_DEVICE_CAPACITY 256u
 #define RTC_CLIENT_OUTPUT_DEVICE_TEXT_CAPACITY 257u
 typedef struct rtc_client_output_device_v1 {
@@ -331,6 +345,14 @@ rtc_client_status rtc_client_v1_create(const rtc_client_options_v1* options,
 rtc_client_status rtc_client_v1_create_development(
     const rtc_client_options_v1* options, uint32_t allow_plaintext,
     rtc_client_v1** output);
+/* Opt in to same-handle reconnect. Keep the handle scoped to one identity
+ * and room. Destroy or shut down when abandoning a retry. */
+rtc_client_status rtc_client_v1_create_recoverable(
+    const rtc_client_options_v1* options, uint32_t allow_plaintext,
+    rtc_client_v1** output);
+/* Remaining server resume budget in milliseconds. -1 if no budget applies. */
+rtc_client_status rtc_client_v1_recovery_remaining_ms(rtc_client_v1* client,
+                                                      int64_t* output);
 /* TTL is 1..86400000 milliseconds, measured from this call by steady clock.
  * Caller must derive it conservatively from validated identity information.
  */

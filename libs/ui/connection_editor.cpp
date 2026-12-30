@@ -46,7 +46,8 @@ ConnectionEditor::ConnectionEditor(QWidget* owner, Workspace& view,
     view_.config_message->setText(
         QStringLiteral("配置尚未保存；保存成功后才可入房。"));
   };
-  for (auto* field : {view_.endpoint, view_.ca_file, view_.output_identity}) {
+  for (auto* field : {view_.endpoint, view_.ca_file, view_.output_identity,
+                      view_.capture_identity}) {
     QObject::connect(field, &QLineEdit::textChanged, owner, changed);
   }
   QObject::connect(view_.media_preference,
@@ -75,6 +76,7 @@ void ConnectionEditor::Submit(bool load) {
   settings.ca_file = view_.ca_file->text().toStdString();
   settings.audio_receive = view_.receive_audio->isChecked();
   settings.output_identity = view_.output_identity->text().toStdString();
+  settings.capture_identity = view_.capture_identity->text().toStdString();
   settings.gain = view_.saved_gain->value() == displayed_gain_
                       ? loaded_gain_
                       : view_.saved_gain->value() / 100.0;
@@ -123,6 +125,8 @@ void ConnectionEditor::Poll() {
     view_.ca_file->setText(QString::fromStdString(result.settings.ca_file));
     view_.output_identity->setText(
         QString::fromStdString(result.settings.output_identity));
+    view_.capture_identity->setText(
+        QString::fromStdString(result.settings.capture_identity));
     view_.receive_audio->setChecked(result.settings.audio_receive);
     view_.saved_gain->setValue(
         static_cast<int>(result.settings.gain * 100 + 0.5));
@@ -182,6 +186,7 @@ void ConnectionEditor::NewDraft() {
   view_.ca_file->clear();
   view_.receive_audio->setChecked(true);
   view_.output_identity->clear();
+  view_.capture_identity->clear();
   view_.saved_gain->setValue(25);
   view_.config->clear();
   updating_ = false;
@@ -241,6 +246,8 @@ void ConnectionEditor::Update() {
                         editable && view_.receive_audio->isChecked());
   view_.output_identity->setEnabled(editable &&
                                     view_.receive_audio->isChecked());
+  view_.capture_identity->setEnabled(editable &&
+                                     view_.receive_audio->isChecked());
   view_.saved_gain->setEnabled(editable && view_.receive_audio->isChecked());
 }
 }  // namespace rtc_client::ui

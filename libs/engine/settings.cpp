@@ -67,9 +67,13 @@ bool Valid(const SessionEngineOptions& options, bool development = false) {
   return application::SupportedMediaPreference(options.media_preference) &&
          (development || !options.development_allow_ws) &&
          (!options.audio_receive ||
-          media::ValidReceiverOptions(
-              {*options.audio_receive, {}, options.video_receive, 1})) &&
+          media::ValidReceiverOptions({*options.audio_receive,
+                                       {},
+                                       options.video_receive,
+                                       1,
+                                       options.audio_capture})) &&
          (!options.video_receive || options.audio_receive.has_value()) &&
+         (!options.audio_capture || options.audio_receive.has_value()) &&
          options.endpoint.size() <= 2048 && options.ca_file.size() <= 4096 &&
          options.ca_file.find('\0') == std::string::npos &&
          WsTransport::ValidOptions(transport) &&
@@ -117,7 +121,7 @@ SettingsResult DecodeSettings(std::string_view text, SettingsPolicy policy) {
       "result_capacity",   "tick_ms",
       "action_timeout_ms", "shutdown_timeout_ms",
       "audio_receive",     "video_receive",
-      "media_mode"};
+      "audio_capture",     "media_mode"};
   for (const auto& item : object.items()) {
     if (allowed.count(item.key()) == 0) {
       return {{}, SettingsError::kUnknownField};
@@ -167,6 +171,17 @@ SettingsResult DecodeSettings(std::string_view text, SettingsPolicy policy) {
     options.audio_receive = media::OutputProfile{
         audio["device_identity"].get<std::string>(),
         audio.value("channels", 2u), audio.value("gain", 0.25)};
+  }
+  if (object.contains("audio_capture")) {
+    const auto& capture = object["audio_capture"];
+    if (!capture.is_object() || capture.size() != 1 ||
+        !capture.contains("device_identity") ||
+        !capture["device_identity"].is_string())
+      return {{}, SettingsError::kInvalidValue};
+    options.audio_capture =
+        media::CaptureProfile{capture["device_identity"].get<std::string>(), 1};
+    if (options.audio_capture->identity.rfind("hw:CARD=", 0) != 0)
+      return {{}, SettingsError::kInvalidValue};
   }
   if (object.contains("video_receive")) {
     const auto& video = object["video_receive"];
@@ -259,6 +274,9 @@ std::optional<std::string> EncodeSettings(const SessionEngineOptions& options,
                                {"height", options.video_receive->height},
                                {"socket", options.video_receive->socket}};
   }
+  if (options.audio_capture)
+    object["audio_capture"] = {
+        {"device_identity", options.audio_capture->identity}};
   if (options.audio_receive) {
     object["audio_receive"] = {
         {"device_identity", options.audio_receive->identity},
@@ -320,6 +338,9 @@ SettingsError PersistSettings(const std::string& filename,
                                {"height", options.video_receive->height},
                                {"socket", options.video_receive->socket}};
   }
+  if (options.audio_capture)
+    object["audio_capture"] = {
+        {"device_identity", options.audio_capture->identity}};
   if (options.audio_receive) {
     object["audio_receive"] = {
         {"device_identity", options.audio_receive->identity},

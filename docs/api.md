@@ -199,10 +199,26 @@ phase：0稳定，1等待Qt遮挡/空场景，2暂停解码，3保留的准备�
 
 ## 前端会话恢复契约（2026-11-18）
 
-公开C ABI仍为一次会话操作及快照边界，本次未新增导出。内部C++ FrontendSession新增RetryNow()，只在kRecovering受理，不增加重试预算；Stop()/Close()取消等待，禁止新待发尝试。StartRequest.automatic_recovery默认true，可供受控调用者关闭；GUI默认启用。
+新增可选 C ABI `rtc_client_v1_create_recoverable(options, allow_plaintext, output)`，明文开关与原开发构造入口一致。原构造函数默认关闭会话续接，不改变既有结构体。可恢复句柄仅供同一身份和目标房间使用。网络或超时失败且传输已关闭、清理无错误时，更新凭证后在原句柄上依次提交 CONNECT 和 JOIN。JOIN 在匹配原房间时消费服务端快照，不重复发送 room.join。放弃恢复时关闭并销毁句柄。
+
+`session.hello` 可携带 `resume.session_id`。收到 `resumed=true` 时核对会话 ID、UID 和 `room.room.room_id`（从响应 data 起算）。已确认入房后快照缺房或错房返回 FORBIDDEN。首次入房未确认且缺房时继续请求。服务端返回 `resumed=false` 则按新会话重新入房。关闭码 4001 和 4003 分别返回 UNAUTHORIZED 和 FORBIDDEN，两者均停止自动重连。稳定 SFU 接收路径通过 `sfu.restartIce` 请求重启，参数为 `{"pc":"recv"}`。RPC 成功不代表媒体已恢复。
+
+`rtc_client_v1_recovery_remaining_ms(client, &remaining)` 查询当前续接剩余毫秒数，输出为 int64_t。-1 表示无活动时限，0 表示已耗尽。查询不会延长时限。自动重试由 FrontendSession 调度，直接使用 C API 的调用方自行执行停止和销毁。
+
+采集快照 error 独立于接收错误。0 正常，1 参数无效，2 设备或回调不可用，3 格式不匹配，4 转换失败。关闭后错误保留，运行状态和计数可用性清除。发言权 has_floor 表示有效授权，不等同于实际发送状态。
+
+内部C++ FrontendSession新增RetryNow()，只在kRecovering受理，不增加重试预算；Stop()/Close()取消等待，禁止新待发尝试。StartRequest.automatic_recovery默认true，可供受控调用者关闭；GUI默认启用。
 
 FrontendSnapshot追加recovery_attempt、retry_in_ms、recovery_error、recovery_exhausted、credential_required及kRecovering阶段；枚举既有值保持不变。非running状态不能用历史成员/视频快照表示在线。SetVideoScene(scene, expected_frontend_generation)与SetOutputGain(gain, expected_frontend_generation)拒绝跨恢复代际的旧UI命令；媒体generation独立，不混用这两个计数域。新连接后仍从服务端获得权威成员和实际媒体模式，不推测P2P/SFU。
 
 ## 同成员双视频源
 
 C ABI不变；video routes的uid可以相同，source、MID及producer_id区分camera/screen。成员计数不按route_count增加；UI的view.id稳定于逻辑来源，不从route数组下标推断。控制/媒体适配层仍核验MID、producer_id、UID与当前权威元数据一致。新增video.selection诊断只记录count及same-member/distinct-members拓扑，不记录UID。新接收sink的一次关键帧请求使用现有SDK/RTCP机制，不新增服务端端点。
+
+## 2026-12-09：本地采集快照（新增，不修改原结构）
+
+`rtc_client_v1_capture_snapshot(client, rtc_client_capture_snapshot_v1*)`只读Engine缓存，无设备IO。初始化struct_size和abi_version，支持更大尾部；旧接口不变。generation对应媒体代际，configured/recording/resources_closed为实际资源状态；硬件格式为已核对的48kHz/2ch/32bit，归一化为48kHz/1ch/16bit。blocks/samples/nonzero_samples/peak为本地PCM指标，只有counters_available非0才有效，不是RTP或听音证据。error为0正常、1参数、2设备、3格式、4转换。当前transmit_enabled始终0：未创建sender，不通过此API开麦。
+
+## 本人状态恢复（S14）
+
+入房应答和恢复快照可携带与 peers 同结构的 self。RK 校验本人 UID 和 audio.muted。服务端静音时关闭本地采集门控，未静音也不能替代本地开麦授权。兼容未提供 self 的旧服务端，保留默认闭麦。主机成员测试与服务端回环分别通过，尚未双端实机验证。

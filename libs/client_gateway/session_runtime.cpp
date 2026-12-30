@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "rtc_client/client_api.h"
+#include "rtc_client/client_gateway/release_guard.h"
 #include "rtc_client/identity/credential.h"
 
 namespace rtc_client::client_gateway {
@@ -82,6 +83,14 @@ rtc_client_audio_statistics_v1 SessionRuntime::audio_statistics() const {
   }
   return result;
 }
+rtc_client_capture_snapshot_v1 SessionRuntime::capture_status() const {
+  rtc_client_capture_snapshot_v1 value{};
+  value.struct_size = sizeof(value);
+  value.abi_version = RTC_CLIENT_ABI_V1;
+  if (rtc_client_v1_capture_snapshot(client_, &value) != RTC_CLIENT_OK)
+    value.error = 2;
+  return value;
+}
 rtc_client_audio_snapshot_v1 SessionRuntime::audio_status() const {
   rtc_client_audio_snapshot_v1 result{};
   result.struct_size = sizeof(result);
@@ -95,7 +104,7 @@ rtc_client_audio_snapshot_v1 SessionRuntime::audio_status() const {
 
 std::unique_ptr<SessionRuntime> SessionRuntime::Create(
     const std::string& settings_json, std::string room, std::string display,
-    bool allow_plaintext) {
+    bool allow_plaintext, bool recoverable) {
   if (settings_json.empty() || settings_json.size() > 16384 || room.empty() ||
       room.size() > 64 || display.size() > 64) {
     return nullptr;
@@ -107,14 +116,19 @@ std::unique_ptr<SessionRuntime> SessionRuntime::Create(
                            static_cast<std::uint32_t>(settings_json.size())};
   rtc_client_v1* client = nullptr;
   const auto created =
-      allow_plaintext ? rtc_client_v1_create_development(&options, 1, &client)
-                      : rtc_client_v1_create(&options, &client);
+      recoverable
+          ? rtc_client_v1_create_recoverable(&options, allow_plaintext, &client)
+          : allow_plaintext
+                ? rtc_client_v1_create_development(&options, 1, &client)
+                : rtc_client_v1_create(&options, &client);
   if (created != RTC_CLIENT_OK) {
     return nullptr;
   }
   try {
-    return std::unique_ptr<SessionRuntime>(
+    auto runtime = std::unique_ptr<SessionRuntime>(
         new SessionRuntime(client, std::move(room), std::move(display)));
+    runtime->recoverable_ = recoverable;
+    return runtime;
   } catch (...) {
     rtc_client_v1_destroy(&client);
     return nullptr;
@@ -126,10 +140,23 @@ SessionRuntime::SessionRuntime(rtc_client_v1* client, std::string room,
     : client_(client), room_(std::move(room)), display_(std::move(display)) {}
 
 SessionRuntime::~SessionRuntime() {
+  std::optional<ReleaseGuard> guard;
+  if (release_budget_.count() > 0) {
+    try {
+      guard.emplace(release_budget_);
+    } catch (...) {
+      // Still join synchronously if the OS cannot start a watchdog thread.
+      std::fputs("rtc.release.watchdog_unavailable\n", stderr);
+    }
+  }
   rtc_client_v1_destroy(&client_);
 }
 
 bool SessionRuntime::Start(const identity::Credential& credential) {
+  if (recoverable_ && !stopping_ && status_.phase == RuntimePhase::kFailed &&
+      status_.transport_closed &&
+      status_.cleanup_error == RTC_CLIENT_ERROR_NONE)
+    status_ = {};
   const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
       credential.expires_at - std::chrono::steady_clock::now());
   if (status_.phase != RuntimePhase::kIdle || remaining.count() <= 0 ||
@@ -178,6 +205,19 @@ void SessionRuntime::RecordError(std::uint32_t error) {
     }
     status_.error = error;
   }
+}
+
+bool SessionRuntime::PauseForRetry(bool closed) {
+  if (!recoverable_ || stopping_ || !closed || normal_.operation ||
+      normal_.request || status_.cleanup_error != RTC_CLIENT_ERROR_NONE ||
+      (status_.error != RTC_CLIENT_ERROR_NETWORK &&
+       status_.error != RTC_CLIENT_ERROR_TIMEOUT))
+    return false;
+  rtc_client_v1_safety_mute(client_);
+  rtc_client_v1_clear_token(client_);
+  status_.transport_closed = true;
+  status_.phase = RuntimePhase::kFailed;
+  return true;
 }
 
 void SessionRuntime::RequestStop() {
@@ -308,7 +348,8 @@ void SessionRuntime::Complete(const rtc_client_result_v1& result) {
     if (result.cleanup_error != RTC_CLIENT_ERROR_NONE) {
       status_.cleanup_error = result.cleanup_error;
     }
-    RequestStop();
+    if (!PauseForRetry(result.transport_closed != 0))
+      RequestStop();
   } else if (!stopping_) {
     if (normal_.kind == RTC_CLIENT_CONNECT) {
       if (Submit(RTC_CLIENT_JOIN, normal_)) {
@@ -364,11 +405,22 @@ void SessionRuntime::Tick() {
       RecordError(snapshot.last_error == RTC_CLIENT_ERROR_NONE
                       ? static_cast<std::uint32_t>(RTC_CLIENT_ERROR_NETWORK)
                       : snapshot.last_error);
-      RequestStop();
+      if (!PauseForRetry(snapshot.transport_closed != 0))
+        RequestStop();
     }
   }
 }
 
+std::optional<std::chrono::steady_clock::time_point>
+SessionRuntime::recovery_deadline() const {
+  const auto now = std::chrono::steady_clock::now();
+  std::int64_t remaining = 0;
+  if (rtc_client_v1_recovery_remaining_ms(client_, &remaining) != RTC_CLIENT_OK)
+    return now;
+  if (remaining < 0)
+    return std::nullopt;
+  return now + std::chrono::milliseconds(remaining);
+}
 bool SessionRuntime::finished() const {
   return status_.phase == RuntimePhase::kStopped ||
          status_.phase == RuntimePhase::kFailed;

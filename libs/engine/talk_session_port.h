@@ -42,6 +42,9 @@ class TalkSessionPort final : public application::SessionPort {
                   std::shared_ptr<MicrophoneGate> gate, Done done, Fault fault,
                   media::ReceiverFactory receiver_factory);
   bool valid() const;
+  std::optional<application::ControlTime> recovery_deadline() const {
+    return recovery_deadline_;
+  }
   application::MediaMode media_mode() const {
     return auto_ ? auto_->actual() : media_mode_;
   }
@@ -82,6 +85,16 @@ class TalkSessionPort final : public application::SessionPort {
   void OnOffer(const ServerRequest& request);
   void TryAnswerOffer();
   void CloseMedia() noexcept;
+  void CheckMediaHealth(const media::ReceiveSnapshot& snapshot);
+  void RestartReceiveIce();
+  bool RestoreRoom(const application::JoinRoom& join);
+  std::string session_id_, target_room_, target_display_;
+  std::optional<protocol::Json> resumed_room_;
+  std::optional<double> applied_gain_;
+  bool join_sent_ = false, preserve_session_ = false;
+  bool confirmed_ = false, detached_ = false, retained_ = false;
+  std::optional<application::ControlTime> disconnected_since_, ice_deadline_;
+  std::uint64_t ice_attempt_ = 0;
   void PollMedia();
 
   asio::io_context& io_;
@@ -119,12 +132,19 @@ class TalkSessionPort final : public application::SessionPort {
   bool media_ready_ = false;
   bool levels_requested_ = false;
   bool waiting_media_close_ = false;
+  bool waiting_fresh_join_ = false;
   std::optional<application::ErrorCode> deferred_close_;
   std::optional<application::SessionAction> pending_;
   std::optional<application::ControlTime> next_ping_;
   std::uint64_t connection_serial_ = 0;
   std::uint64_t connection_generation_ = 0;
   std::uint64_t rpc_generation_ = 1;
+  std::optional<application::ControlTime> media_close_started_;
+  bool media_close_slow_ = false;
+  unsigned missed_pings_ = 0;
+  application::ControlTime hello_sent_at_{};
+  std::optional<std::chrono::seconds> resume_ttl_;
+  std::optional<application::ControlTime> recovery_deadline_;
   int heartbeat_seconds_ = 15;
   bool transport_active_ = false;
   bool ready_ = false;

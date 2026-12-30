@@ -51,6 +51,24 @@ int main(int argc, char** argv) {
     rtc_client::frontend::FrontendSnapshot state;
     settings.Refresh(state, false, false);
     CHECK(notice->text().contains(QStringLiteral("不会自动替换")));
+    state.capture.configured = state.capture.recording = 1;
+    state.capture.hardware_rate = state.capture.normalized_rate = 48000;
+    state.capture.hardware_channels = 2;
+    state.capture.hardware_bits = 32;
+    state.capture.normalized_channels = 1;
+    state.capture.normalized_bits = 16;
+    state.capture_identity = "hw:CARD=rockchipes83111,DEV=0";
+    settings.Refresh(state, false, false);
+    const auto* capture_status =
+        dialog->findChild<QLabel*>("device-capture-status");
+    CHECK(capture_status &&
+          capture_status->text().contains(QStringLiteral("正在本地采集")) &&
+          capture_status->text().contains(QStringLiteral("未发送")));
+    state.capture.error = 3;
+    settings.Refresh(state, false, false);
+    CHECK(capture_status->text().contains(QStringLiteral("格式不匹配")));
+    state.capture = {};
+
     CHECK(view.output_identity->text() == "missing-device" &&
           devices->currentIndex() == 0);
     CHECK(!live->isEnabled() && !save->isEnabled());

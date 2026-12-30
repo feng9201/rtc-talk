@@ -8,6 +8,9 @@ if(NOT result EQUAL 0)
   message(FATAL_ERROR "Cannot read client API exports")
 endif()
 set(expected
+  rtc_client_v1_recovery_remaining_ms
+  rtc_client_v1_create_recoverable
+  rtc_client_v1_capture_snapshot
   rtc_client_v1_media_transition
   rtc_client_v1_media_mode rtc_client_v1_abi_version rtc_client_v1_create rtc_client_v1_create_development rtc_client_v1_replace_token
   rtc_client_v1_clear_token rtc_client_v1_submit rtc_client_v1_poll_submission
@@ -29,4 +32,4 @@ endforeach()
 if(expected)
   message(FATAL_ERROR "Missing client API exports: ${expected}")
 endif()
-message(STATUS "Only the twenty-one versioned C API functions are exported")
+message(STATUS "Only the approved versioned C API functions are exported")

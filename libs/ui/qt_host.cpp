@@ -28,6 +28,7 @@
 #include <memory>
 #include <utility>
 #include "argument_encoding.h"
+#include "capture_projection.h"
 #include "connection_editor.h"
 #include "desktop/control_button.h"
 #include "desktop/segmented_control.h"
@@ -434,6 +435,12 @@ class ClientWindow final : public QWidget {
           break;
       }
     }
+    if (state.phase == FrontendPhase::kFinished && !state.startup_error) {
+      if (state.session.error == RTC_CLIENT_ERROR_FORBIDDEN)
+        phase = QStringLiteral("房间不可用或已失去入房权限，自动重连已停止");
+      if (state.session.error == RTC_CLIENT_ERROR_UNAUTHORIZED)
+        phase = QStringLiteral("登录已失效或账号在其他终端登录，请重新连接");
+    }
     if (state.session.error == RTC_CLIENT_ERROR_MEDIA_MODE_CONFLICT) {
       phase = QStringLiteral("媒体模式与房间条件冲突，请离房后检查模式配置");
     }
@@ -444,7 +451,7 @@ class ClientWindow final : public QWidget {
     } else if (state.credential_required) {
       phase = QStringLiteral("凭证已过期，请重新输入 Token 后连接");
     } else if (state.recovery_exhausted) {
-      phase = QStringLiteral("自动重连已达上限，请检查网络后重新连接");
+      phase = QStringLiteral("自动重连次数或恢复时限已用尽，请重新连接");
     }
     if (!busy && !validation_error_.isEmpty()) {
       phase = validation_error_;
@@ -512,6 +519,7 @@ class ClientWindow final : public QWidget {
             .arg(stats.sample_id));
     // Product state projection must not depend on optional diagnostic logging.
     // Run after the shared gain/configuration widgets have been synchronized.
+    UpdateCapture(views_, state);
     devices_->Refresh(state, closing_, configuration_->dirty());
     diagnostics_->Refresh(state, closing_);
   }
@@ -571,7 +579,7 @@ int Run(int argc, char** argv) {
   if (!log.healthy()) {
     return 6;
   }
-  auto session = frontend::FrontendSession::Create(*identity_provider);
+  auto session = frontend::FrontendSession::Create(*identity_provider, true);
   if (!session) {
     return 6;
   }

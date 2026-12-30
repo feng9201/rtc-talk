@@ -51,7 +51,8 @@ std::unique_ptr<media::ReceiveWorker> CreateWorker(
       2);
 }
 void Run(bool offerer, bool fail_sfu, bool late_offer = false,
-         bool capacity_timeout = false, bool sfu_only = false) {
+         bool capacity_timeout = false, bool sfu_only = false,
+         bool fail_rollback = false) {
   auto state = std::make_shared<State>();
   auto worker = CreateWorker(state);
   media::ReceiverOptions options;
@@ -118,7 +119,14 @@ void Run(bool offerer, bool fail_sfu, bool late_offer = false,
       coordinator->Blanked();
     }
     coordinator->Tick(Clock::now());
-    for (const auto& reply : worker->TakeReplies()) {
+    for (auto reply : worker->TakeReplies()) {
+      if (fail_rollback && state->fail_answer &&
+          reply.kind == media::ReceiveJobKind::kPathSnapshot) {
+        reply.error = media::ReceiveError::kNetwork;
+        CHECK(coordinator->Reply(reply, Clock::now()));
+        CHECK(coordinator->error() == app::ErrorCode::kNetwork);
+        return;
+      }
       auto wrong = reply;
       wrong.generation = 77;
       CHECK(!coordinator->Reply(wrong, Clock::now()));
@@ -232,6 +240,11 @@ void Run(bool offerer, bool fail_sfu, bool late_offer = false,
         "sfu.offer",
         {{"sdp", "sfu-offer"}, {"consumers", consumers}}};
     coordinator->Request(offer, members, Clock::now());
+    if (fail_rollback) {
+      until([&] { return coordinator->error() == app::ErrorCode::kNetwork; });
+      CHECK(!acks.at(fallback.id).ok && !acks.at(offer.id).ok);
+      return;
+    }
     until([&] { return coordinator->phase() == 0; });
     if (fail_sfu) {
       CHECK(!acks.at(fallback.id).ok && !acks.at(offer.id).ok);
@@ -617,6 +630,7 @@ int main() {
     Run(true, false);
     Run(false, false);
     Run(true, true);
+    Run(true, true, false, false, false, true);
     Run(true, false, true);
     Run(true, false, true, true);
     Run(true, false, false, false, true);

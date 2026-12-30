@@ -13,6 +13,7 @@
 #include "api/audio/audio_device.h"
 #include "api/peer_connection_interface.h"
 #include "api/scoped_refptr.h"
+#include "capture_device.h"
 #include "output_only_device.h"
 #include "rtc_base/thread.h"
 #include "rtc_client/media/audio_path_gate.h"
@@ -54,7 +55,17 @@ class WebRtcMediaHost final {
   webrtc::PeerConnectionFactoryInterface* factory() const {
     return factory_.get();
   }
-  webrtc::AudioDeviceModule* device() const { return real_.get(); }
+  webrtc::AudioDeviceModule* device() const { return output_.get(); }
+  CaptureSnapshot capture_status() const {
+    if (!capture_)
+      return {};
+    auto result = capture_->capture_snapshot();
+    if (result.error != CaptureError::kNone && result.running) {
+      capture_->StopRecording();
+      result.running = capture_->Recording();
+    }
+    return result;
+  }
 #if defined(RTC_H264_DISPLAY)
   const std::shared_ptr<VideoBudget>& video_budget() const {
     return video_budget_;
@@ -77,6 +88,7 @@ class WebRtcMediaHost final {
   webrtc::scoped_refptr<webrtc::AudioDeviceModule> real_;
   webrtc::scoped_refptr<OutputOnlyDevice> output_;
   webrtc::scoped_refptr<webrtc::PeerConnectionFactoryInterface> factory_;
+  webrtc::scoped_refptr<CaptureDevice> capture_;
   AudioPathGate gate_;
   std::uint64_t scene_owner_ = 0, scene_revision_ = 0;
   std::map<std::uint64_t, PeerSlot> peers_;

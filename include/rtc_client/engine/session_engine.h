@@ -36,15 +36,19 @@ struct SessionEngineOptions {
   application::SessionControllerOptions control;
   std::optional<media::OutputProfile> audio_receive;
   std::optional<WaylandCanvas> video_receive = std::nullopt;
+  std::optional<media::CaptureProfile> audio_capture = std::nullopt;
   // Explicit internal backend qualification, not a persisted user option.
   bool automatic_media = application::P2pReceiveAvailable();
+  // Only for an owner that reuses this engine during bounded reconnects.
+  bool resume_session = false;
 };
 
 /**
  * Public calls are thread-safe while the owner retains the object. Accepted
  * operations finish through TakeResults; a ready submission is NOT success.
  * Destruction requests shutdown and joins; never destroy from TokenProvider.
- * Optional receive-only media uses the injected qualified backend; no capture.
+ * Optional media uses the injected qualified backend. Explicit local capture
+ * does not enable an audio sender.
  * This internal C++ facade is not a public stable ABI.
  */
 class SessionEngine final {
@@ -62,6 +66,7 @@ class SessionEngine final {
   std::shared_future<application::Submission> Submit(
       application::SessionCommand command);
   application::SessionSnapshot snapshot() const;
+  std::optional<application::ControlTime> recovery_deadline() const;
   media::ReceiveStatus audio_status() const;
   application::MembersSnapshot members() const;
   application::MediaModeSnapshot media_mode() const;

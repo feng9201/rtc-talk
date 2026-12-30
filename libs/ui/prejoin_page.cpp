@@ -223,14 +223,14 @@ void BuildPrejoinPage(Workspace& view, QWidget* owner,
   right->addWidget(divider);
   right->addWidget(Label(devices, QStringLiteral("麦克风"), "TitleSmall"));
   auto* microphone = new QComboBox(devices);
+  view.capture_device = microphone;
   microphone->setObjectName("microphone-device");
   microphone->addItem(QStringLiteral("采集设备待确认"));
   microphone->setEnabled(false);
   right->addWidget(microphone);
-  right->addWidget(Label(
-      devices,
-      QStringLiteral(
-          "麦克风暂不可用，当前保持关闭。设备验证通过后开放选择和开麦。")));
+  view.capture_hint =
+      Label(devices, QStringLiteral("未启用采集；上行音频待接入。"));
+  right->addWidget(view.capture_hint);
   right->addStretch();
   auto* save = theme::Button(QStringLiteral("保存设置"), "default", devices);
   save->setObjectName("save-preferences");
@@ -252,11 +252,18 @@ void BuildPrejoinPage(Workspace& view, QWidget* owner,
   auto* details_form = new QFormLayout;
   view.config = Input(dialog, arguments.value("config"), "config", 4096);
   view.ca_file = Input(dialog, {}, "ca-file", 4096);
+  view.capture_identity = Input(dialog, {}, "capture-identity", 255);
+  view.capture_identity->setPlaceholderText(
+      QStringLiteral("留空不采集；hw:CARD=rockchipes83111,DEV=0"));
+  view.capture_identity->setToolTip(
+      QStringLiteral("仅启用本地采集，仍不发送音频。"));
   view.output_identity = Input(dialog, {}, "output-identity", 256);
   details_form->addRow(QStringLiteral("配置文件"), view.config);
   details_form->addRow(QStringLiteral("CA 证书文件"), view.ca_file);
   details_form->addRow(QStringLiteral("播放设备完整标识"),
                        view.output_identity);
+  details_form->addRow(QStringLiteral("采集设备硬件标识（可选）"),
+                       view.capture_identity);
   details->addLayout(details_form);
   view.receive_audio = new QCheckBox(QStringLiteral("接收远端音频"), dialog);
   view.receive_audio->setObjectName("receive-audio");
