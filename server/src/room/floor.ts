@@ -1,3 +1,4 @@
+import { Serial } from './serial.js';
 import { TalkError } from '../gateway/protocol.js';
 import type { Logger } from '../logger.js';
 import type { RoomPolicy } from './policy.js';
@@ -27,6 +28,8 @@ export interface FloorDeps {
 }
 
 interface FloorState {
+  serial: Serial;
+  members: Map<string, symbol>;
   holder: string | null;
   queue: string[];
   expiresAt: number | undefined;
@@ -55,8 +58,24 @@ export class Floor {
     return view;
   }
 
+  private change<T>(roomId: string, uid: string, operation: (current: () => boolean) => Promise<T>): Promise<T> {
+    const st = this.ensure(roomId);
+    const version = st.members.get(uid) ?? Symbol(uid);
+    st.members.set(uid, version);
+    const current = () =>
+      this.rooms.get(roomId) === st && st.members.get(uid) === version && this.deps.members(roomId).includes(uid);
+    return st.serial.run(async () => {
+      if (!current()) throw new TalkError(409, 'floor member changed');
+      return operation(current);
+    });
+  }
+
   /** 申请发言：空闲即批；被占用则排队，moderated 下需主持人放行 */
-  async request(roomId: string, uid: string): Promise<{ granted: boolean; queue_pos?: number }> {
+  request(roomId: string, uid: string): Promise<{ granted: boolean; queue_pos?: number }> {
+    return this.change(roomId, uid, () => this.requestOnce(roomId, uid));
+  }
+
+  private async requestOnce(roomId: string, uid: string): Promise<{ granted: boolean; queue_pos?: number }> {
     const policy = this.requirePolicy(roomId);
     if (policy.talk_mode === 'free') return { granted: true };
     const st = this.ensure(roomId);
@@ -67,6 +86,8 @@ export class Floor {
       this.publish(roomId);
       return { granted: false, queue_pos: pos };
     }
+    if (!st.holder && st.queue.length && policy.talk_mode === 'ptt') await this.next(roomId);
+    if (st.holder === uid) return { granted: true };
     if (!st.holder) {
       await this.hold(roomId, uid);
       return { granted: true };
@@ -78,7 +99,11 @@ export class Floor {
     return { granted: false, queue_pos: pos };
   }
 
-  async release(roomId: string, uid: string): Promise<void> {
+  release(roomId: string, uid: string): Promise<void> {
+    return this.change(roomId, uid, () => this.releaseOnce(roomId, uid));
+  }
+
+  private async releaseOnce(roomId: string, uid: string): Promise<void> {
     const st = this.rooms.get(roomId);
     if (!st) return;
     const queued = st.queue.includes(uid);
@@ -88,20 +113,29 @@ export class Floor {
       return;
     }
     await this.dropHolder(roomId, st, uid);
-    await this.next(roomId);
+    if (this.rooms.get(roomId) === st) await this.next(roomId);
   }
 
   /** 主持人放行（host.grant allow=true）；改授他人时原持有人收到 reason=preempt */
-  async grant(roomId: string, uid: string): Promise<void> {
+  grant(roomId: string, uid: string): Promise<void> {
+    return this.change(roomId, uid, (current) => this.grantOnce(roomId, uid, current));
+  }
+
+  private async grantOnce(roomId: string, uid: string, current: () => boolean): Promise<void> {
     const st = this.ensure(roomId);
     if (st.holder === uid) return;
     const prev = st.holder;
     if (prev) await this.dropHolder(roomId, st, prev, 'preempt');
+    if (!current()) throw new TalkError(409, 'floor member changed');
     await this.hold(roomId, uid);
   }
 
   /** 收回发言权（主持人 / 超时） */
-  async revoke(roomId: string, uid: string, reason: RevokeReason = 'host'): Promise<void> {
+  revoke(roomId: string, uid: string, reason: RevokeReason = 'host'): Promise<void> {
+    return this.change(roomId, uid, () => this.revokeOnce(roomId, uid, reason));
+  }
+
+  private async revokeOnce(roomId: string, uid: string, reason: RevokeReason = 'host'): Promise<void> {
     const st = this.rooms.get(roomId);
     if (!st) return;
     if (st.holder !== uid) {
@@ -110,13 +144,14 @@ export class Floor {
       return;
     }
     await this.dropHolder(roomId, st, uid, reason);
-    await this.next(roomId);
+    if (this.rooms.get(roomId) === st) await this.next(roomId);
   }
 
   /** 成员离开：清掉队列位置；持有者离开则由下一位递补 */
   drop(roomId: string, uid: string): void {
     const st = this.rooms.get(roomId);
     if (!st) return;
+    st.members.delete(uid);
     st.queue = st.queue.filter((x) => x !== uid);
     if (st.holder !== uid) {
       this.publish(roomId);
@@ -125,7 +160,18 @@ export class Floor {
     st.holder = null;
     this.clearTimer(st);
     this.publish(roomId);
-    void this.next(roomId);
+    void st.serial
+      .run(async () => {
+        if (this.rooms.get(roomId) === st && !st.holder) await this.next(roomId);
+      })
+      .catch((err: unknown) => {
+        this.log.error({ err, roomId }, 'floor promotion failed');
+      });
+  }
+
+  clearQueue(roomId: string): void {
+    const st = this.rooms.get(roomId);
+    if (st) st.queue = [];
   }
 
   /** 房间关闭 / 切回 free：清空发言权 */
@@ -143,7 +189,19 @@ export class Floor {
       this.publish(roomId);
       return;
     }
-    for (const uid of this.deps.members(roomId)) await this.setMic(roomId, uid, false);
+    const st = this.ensure(roomId);
+    await st.serial.run(async () => {
+      for (const uid of this.deps.members(roomId)) {
+        if (this.rooms.get(roomId) !== st) return;
+        if (!this.deps.members(roomId).includes(uid)) continue;
+        try {
+          await this.setMic(roomId, uid, false);
+        } catch (err) {
+          this.log.error({ err, roomId, uid }, 'policy mute failed');
+        }
+      }
+    });
+    if (this.rooms.get(roomId) !== st) return;
     this.publish(roomId);
     this.log.info({ room: roomId, mode: policy.talk_mode }, 'floor reset for talk mode');
   }
@@ -161,20 +219,40 @@ export class Floor {
     const holdMs = policy.ptt_max_hold_sec * 1000;
     st.expiresAt = Date.now() + holdMs;
     this.clearTimer(st);
-    st.timer = setTimeout(() => void this.expire(roomId, uid), holdMs);
-    st.timer.unref?.();
-    await this.setMic(roomId, uid, true);
+    const timer = setTimeout(() => {
+      void st.serial
+        .run(async () => {
+          if (st.timer === timer) await this.expire(roomId, uid);
+        })
+        .catch((err: unknown) => {
+          this.log.error({ err, roomId, uid }, 'floor expiry failed');
+        });
+    }, holdMs);
+    st.timer = timer;
+    timer.unref?.();
+    try {
+      await this.setMic(roomId, uid, true);
+      if (this.rooms.get(roomId) !== st || st.timer !== timer) throw new TalkError(409, 'floor changed');
+    } catch (err) {
+      if (this.rooms.get(roomId) === st && st.timer === timer) {
+        await this.dropHolder(roomId, st, uid);
+      }
+      throw err;
+    }
     this.publish(roomId);
   }
 
-  /** 收回当前持有人：先暂停 producer，再清状态并广播 */
+  /** 收回当前持有人：立即撤销开麦资格，等待暂停完成后才允许递补 */
   private async dropHolder(roomId: string, st: FloorState, uid: string, reason?: RevokeReason): Promise<void> {
     st.holder = null;
     st.expiresAt = undefined;
     this.clearTimer(st);
     if (reason) this.deps.notify(uid, 'floor.revoked', { reason });
-    await this.setMic(roomId, uid, false);
-    this.publish(roomId);
+    try {
+      await this.setMic(roomId, uid, false);
+    } finally {
+      if (this.rooms.get(roomId) === st) this.publish(roomId);
+    }
   }
 
   /** 队列递补：跳过已离房的成员 */
@@ -196,7 +274,7 @@ export class Floor {
     if (!st || st.holder !== uid) return;
     this.log.info({ room: roomId, uid }, 'floor expired');
     await this.dropHolder(roomId, st, uid, 'timeout');
-    await this.next(roomId);
+    if (this.rooms.get(roomId) === st) await this.next(roomId);
   }
 
   private async setMic(roomId: string, uid: string, on: boolean): Promise<void> {
@@ -225,7 +303,14 @@ export class Floor {
   private ensure(roomId: string): FloorState {
     let st = this.rooms.get(roomId);
     if (!st) {
-      st = { holder: null, queue: [], expiresAt: undefined, timer: undefined };
+      st = {
+        serial: new Serial(),
+        members: new Map(),
+        holder: null,
+        queue: [],
+        expiresAt: undefined,
+        timer: undefined,
+      };
       this.rooms.set(roomId, st);
     }
     return st;

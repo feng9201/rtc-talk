@@ -169,6 +169,7 @@ export class RoomManager {
     if (!room || !self) return undefined;
     return {
       room: { room_id: room.id, policy: room.policy, role: self.role },
+      self: { ...self, audio: { ...self.audio }, video: { ...self.video } },
       peers: [...room.members.values()].filter((p) => p.uid !== uid),
       floor: { holder: null, queue: [] as string[] },
     };

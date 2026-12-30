@@ -5,6 +5,7 @@ import type { Room } from '../room/room-manager.js';
 import { desiredMediaMode, type MediaMode } from './mode-policy.js';
 
 const MAX_CANDIDATES = 100;
+const MAX_SWITCH_REQUESTS = 3;
 
 export type ModeReason = 'peer_count' | 'p2p_failed' | 'policy';
 
@@ -33,7 +34,14 @@ export interface RoomModeDeps {
   notify(uid: string, method: string, data: unknown): void;
 }
 
+interface SwitchProgress {
+  reason: ModeReason;
+  pending: Map<string, number>;
+  running: boolean;
+}
+
 interface P2pSession {
+  switching?: SwitchProgress;
   id: string;
   offerer: string;
   answerer: string;
@@ -181,6 +189,10 @@ export class RoomMode {
       stickySfu: state.stickySfu,
       talkMode: room.policy.talk_mode,
     });
+    if (state.p2p?.switching) {
+      this.advanceSwitch(roomId, state, state.p2p);
+      return;
+    }
     if (desired === state.mode) {
       state.pendingReason = undefined;
       return;
@@ -234,38 +246,60 @@ export class RoomMode {
     }
     const targets = [session.offerer, session.answerer].filter((uid) => room.members.has(uid));
     this.log.info({ room: roomId, session: session.id, reason, targets }, 'switching to sfu');
-    void this.finishSwitch(roomId, state, session.id, targets, reason).catch((err: unknown) => {
-      this.log.error({ err, room: roomId }, 'sfu switch failed');
-    });
+    session.switching = { reason, pending: new Map(targets.map((uid) => [uid, 0])), running: false };
+    this.advanceSwitch(roomId, state, session);
   }
 
-  private async finishSwitch(
-    roomId: string,
-    state: RoomState,
-    sessionId: string,
-    targets: string[],
-    reason: ModeReason,
-  ): Promise<void> {
-    const payload = { mode: 'sfu' as const, reason, media_mode: 'sfu' as const };
-    const acks = await Promise.all(
-      targets.map(async (uid) => {
-        if (!this.deps.online(uid)) return true;
+  // 允许 SFU 建链时保留旧会话，只向尚未完成切换的成员重发。
+  private advanceSwitch(roomId: string, state: RoomState, session: P2pSession): void {
+    const progress = session.switching;
+    const room = this.deps.room(roomId);
+    if (!room || !progress || state.closed || state.p2p !== session) return;
+    const targets = [session.offerer, session.answerer].filter((uid) => room.members.has(uid));
+    const remaining = [...progress.pending.keys()].filter((uid) => progress.pending.get(uid)! < MAX_SWITCH_REQUESTS);
+    if (targets.length < 2 || (!progress.running && !remaining.length)) {
+      if (progress.pending.size && targets.length === 2)
+        this.log.warn({ roomId, session: session.id, pending: [...progress.pending.keys()] }, 'sfu switch exhausted');
+      this.dropSession(state);
+      for (const uid of targets) if (this.deps.online(uid)) this.deps.notify(uid, 'p2p.close', { session: session.id });
+      return;
+    }
+    if (progress.running || session.timer) return;
+    const online = remaining.filter((uid) => this.deps.online(uid));
+    if (!online.length) return; // 离线不消耗重试次数，恢复或离房时 sync 继续推进。
+    progress.running = true;
+    const payload = { mode: 'sfu', media_mode: 'sfu', reason: progress.reason };
+    void Promise.all(
+      online.map(async (uid) => {
         try {
+          progress.pending.set(uid, progress.pending.get(uid)! + 1);
           await this.deps.request(uid, 'room.mediaMode', payload);
-          return true;
+          progress.pending.delete(uid);
         } catch (err) {
-          this.log.warn({ err, uid, room: roomId, session: sessionId }, 'sfu mediaMode failed');
-          return false;
+          this.log.warn({ err, uid, roomId, session: session.id }, 'sfu mediaMode failed');
         }
       }),
-    );
-    if (state.closed || state.p2p?.id !== sessionId) return;
-    if (acks.some((ok) => !ok)) return;
-    for (const uid of targets) {
-      if (this.deps.online(uid)) this.deps.notify(uid, 'p2p.close', { session: sessionId });
-    }
-    if (state.p2p?.id === sessionId) state.p2p = undefined;
-    this.log.info({ room: roomId, session: sessionId }, 'p2p closed after sfu ready');
+    )
+      .then(() => {
+        if (state.closed || state.p2p !== session) return;
+        progress.running = false;
+        const retry = online.filter(
+          (uid) => progress.pending.has(uid) && progress.pending.get(uid)! < MAX_SWITCH_REQUESTS,
+        );
+        if (!retry.length) {
+          this.advanceSwitch(roomId, state, session);
+          return;
+        }
+        session.timer = setTimeout(
+          () => {
+            session.timer = undefined;
+            this.advanceSwitch(roomId, state, session);
+          },
+          500 * Math.max(...retry.map((uid) => progress.pending.get(uid)!)),
+        );
+        session.timer.unref?.();
+      })
+      .catch((err: unknown) => this.log.error({ err, roomId }, 'sfu switch failed'));
   }
 
   private onTimeout(roomId: string, sessionId: string): Promise<void> {

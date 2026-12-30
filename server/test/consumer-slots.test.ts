@@ -150,4 +150,25 @@ describe('consumer MID reservations', () => {
     await a;
     expect(calls).toHaveLength(0);
   });
+
+  it.each(['exhaust', 'close', 'recover'])('bounds quiet receiver retries on %s', async (scenario) => {
+    vi.useFakeTimers();
+    try {
+      fixture();
+      let attempts = 0;
+      const negotiate = vi
+        .spyOn(peer as unknown as { negotiateOnce(): Promise<void> }, 'negotiateOnce')
+        .mockImplementation(async () => {
+          attempts++;
+          if (scenario !== 'recover' || attempts === 1) throw new Error('answer timeout');
+        });
+      peer['schedule']();
+      await vi.advanceTimersByTimeAsync(150);
+      if (scenario === 'close') peer.close();
+      await vi.advanceTimersByTimeAsync(10000);
+      expect(negotiate).toHaveBeenCalledTimes(scenario === 'close' ? 1 : scenario === 'recover' ? 2 : 4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

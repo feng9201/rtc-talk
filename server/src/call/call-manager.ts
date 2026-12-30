@@ -23,7 +23,7 @@ interface Call {
   callees: string[];
   media: unknown;
   state: CallState;
-  rejected: Set<string>;
+
   timer: NodeJS.Timeout | undefined;
   done: boolean;
 }
@@ -88,7 +88,7 @@ export class CallManager {
       callees,
       media: d.media ?? {},
       state: 'ringing',
-      rejected: new Set(),
+
       timer: undefined,
       done: false,
     };
@@ -120,6 +120,19 @@ export class CallManager {
     if (call.state !== 'ringing') throw new TalkError(409, 'call is not ringing');
     call.state = 'accepted';
     this.clearTimer(call);
+    // 现有呼叫只有一个接听态，首位接听者胜出。
+    for (const other of call.callees) {
+      if (other === uid) continue;
+      this.byUid.delete(other);
+      this.deps.notify(other, 'call.state', { call_id: call.id, state: 'cancelled' });
+    }
+    call.callees = [uid];
+    call.timer = setTimeout(() => {
+      if (call.done) return;
+      if ([call.caller, uid].some((id) => this.deps.lookup(id)?.roomId !== call.roomId)) this.finish(call, 'timeout');
+      else this.clearTimer(call);
+    }, this.deps.ringTimeoutMs);
+    call.timer.unref?.();
     this.log.info({ call: call.id, uid }, 'call accepted');
     this.tell(call, 'call.state', { call_id: call.id, state: 'accepted' }, uid);
     return {};
@@ -129,13 +142,17 @@ export class CallManager {
     const d = parseData(RejectSchema, data);
     const call = this.require(uid, d, 'callee');
     if (call.state !== 'ringing') throw new TalkError(409, 'call is not ringing');
-    call.rejected.add(uid);
-    if (call.rejected.size < call.callees.length) {
-      this.deps.notify(call.caller, 'call.state', { call_id: call.id, state: 'rejected', code: d.code });
-      return {};
-    }
-    this.finish(call, 'rejected', d.code);
+    this.decline(call, uid, d.code);
     return {};
+  }
+
+  private decline(call: Call, uid: string, code: number): void {
+    if (call.callees.length === 1) {
+      this.finish(call, 'rejected', code);
+      return;
+    }
+    call.callees = call.callees.filter((id) => id !== uid);
+    this.byUid.delete(uid);
   }
 
   cancel(uid: string, data: unknown): Record<string, never> {
@@ -153,7 +170,7 @@ export class CallManager {
     const members = this.deps.roomMembers(roomId);
     if (call.state === 'ringing') {
       if (uid === call.caller) this.finish(call, 'cancelled');
-      else this.finish(call, 'rejected', 603);
+      else this.decline(call, uid, 603);
     } else if (call.state === 'accepted') {
       this.finish(call, 'ended');
     } else {
@@ -163,16 +180,17 @@ export class CallManager {
     return { roomId, action: members <= 2 ? 'dissolve' : 'leave' };
   }
 
+  onPeerLeft(roomId: string, uid: string): void {
+    const call = this.byRoom.get(roomId);
+    if (call?.state === 'accepted' && this.isParty(call, uid)) this.finish(call, 'ended');
+  }
+
   onUserGone(uid: string): void {
     const call = this.byId.get(this.byUid.get(uid) ?? '');
     if (!call || call.done) return;
     if (call.state === 'ringing') {
       if (uid === call.caller) this.finish(call, 'cancelled');
-      else {
-        call.rejected.add(uid);
-        if (call.rejected.size >= call.callees.length) this.finish(call, 'rejected', 480);
-        else this.deps.notify(call.caller, 'call.state', { call_id: call.id, state: 'rejected', code: 480 });
-      }
+      else this.decline(call, uid, 480);
       return;
     }
     if (call.state === 'accepted') this.finish(call, 'ended');

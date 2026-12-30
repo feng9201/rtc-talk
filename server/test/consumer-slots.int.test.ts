@@ -59,3 +59,64 @@ it('keeps concurrent rejoin camera and screen in the actual mediasoup subscripti
     worker.close();
   }
 });
+
+it.each(['append', 'replace', 'reject', 'leave'])(
+  'binds delayed answer to the offered Consumer on %s',
+  async (scenario) => {
+    const worker = await mediasoup.createWorker({ workerBin: process.env.MEDIASOUP_WORKER_BIN });
+    let peer: PeerMedia | undefined;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let captured!: () => void;
+    const started = new Promise<void>((resolve) => {
+      captured = resolve;
+    });
+    let calls = 0;
+    try {
+      const router = await worker.createRouter({ mediaCodecs: MEDIA_CODECS });
+      const server = await worker.createWebRtcServer({ listenInfos: [{ protocol: 'udp', ip: '127.0.0.1', port: 0 }] });
+      const sender = await router.createDirectTransport();
+      const audio = (ssrc: number) =>
+        sender.produce({
+          kind: 'audio',
+          rtpParameters: {
+            codecs: [{ mimeType: 'audio/opus', payloadType: 111, clockRate: 48000, channels: 2 }],
+            encodings: [{ ssrc }],
+          },
+        });
+      peer = new PeerMedia(
+        'receiver',
+        router,
+        server,
+        pino({ enabled: false }),
+        async (_, offer) => {
+          if (++calls > 1) throw Error('second offer declined');
+          captured();
+          await gate;
+          return offer.sdp
+            .replaceAll('a=setup:actpass', 'a=setup:active')
+            .replaceAll('a=sendonly', scenario === 'reject' ? 'a=inactive' : 'a=recvonly');
+        },
+        true,
+      );
+      const first = await audio(101);
+      await peer['openConsumer'](first, 'alice');
+      await started;
+      const original = peer['slots'][0]!.consumer!;
+      if (scenario === 'replace') peer.unsubscribe(first.id);
+      if (scenario === 'append' || scenario === 'replace') await peer['openConsumer'](await audio(102), 'bob');
+      if (scenario === 'leave') peer.close();
+      release();
+      await expect.poll(() => peer!['busy']).toBe(false);
+      if (scenario === 'append') expect(original.paused).toBe(false);
+      if (scenario === 'leave' || scenario === 'replace') expect(original.closed).toBe(true);
+      if (scenario !== 'leave') expect(peer['slots'].at(-1)!.consumer!.paused).toBe(true);
+    } finally {
+      release();
+      peer?.close();
+      worker.close();
+    }
+  },
+);

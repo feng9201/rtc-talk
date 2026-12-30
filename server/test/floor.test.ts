@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createLogger } from '../src/logger.js';
 import { Floor, type FloorView } from '../src/room/floor.js';
 import type { RoomPolicy } from '../src/room/policy.js';
@@ -24,6 +24,7 @@ function setup(patch: Partial<RoomPolicy> = {}, members: string[] = ['alice', 'b
     policy: policy(patch),
     members: new Set(members),
     muted: new Map<string, boolean>(),
+    fail: undefined as string | undefined,
     mic: new Map<string, boolean>(),
     broadcasts: [] as { method: string; data: FloorView }[],
     notes: [] as { uid: string; method: string; data: { reason?: string } }[],
@@ -37,6 +38,10 @@ function setup(patch: Partial<RoomPolicy> = {}, members: string[] = ['alice', 'b
       state.muted.set(uid, muted);
     },
     applyMic: async (_roomId, uid, on) => {
+      if (state.fail === uid) {
+        state.fail = undefined;
+        throw new Error('mic failed');
+      }
       state.mic.set(uid, on);
     },
     notify: (uid, method, data) => state.notes.push({ uid, method, data: data as { reason?: string } }),
@@ -138,4 +143,70 @@ describe('floor', () => {
     expect(state.mic.size).toBe(0);
     expect(floor.view('r')).toEqual({ holder: null, queue: [] });
   });
+});
+
+it('rolls back a failed automatic promotion after the holder leaves', async () => {
+  const { floor, state } = setup();
+  await floor.request('r', 'alice');
+  await floor.request('r', 'bob');
+  state.fail = 'bob';
+  floor.drop('r', 'alice');
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  expect(floor.view('r').holder).toBeNull();
+  expect(state.muted.get('bob')).toBe(true);
+  expect(state.mic.get('bob')).toBe(false);
+  floor.close();
+});
+
+it('handles a failed expiry without granting the next mic', async () => {
+  vi.useFakeTimers();
+  const { floor, state, last } = setup({ ptt_max_hold_sec: 1 });
+  try {
+    await floor.request('r', 'alice');
+    await floor.request('r', 'bob');
+    state.fail = 'alice';
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(last()).toEqual({ holder: null, queue: ['bob'] });
+    expect(state.mic.has('bob')).toBe(false);
+  } finally {
+    floor.close();
+    vi.useRealTimers();
+  }
+});
+
+it.each(['release', 'revoke', 'expiry'])('keeps FIFO during delayed %s', async (event) => {
+  vi.useFakeTimers();
+  const { floor, state } = setup({ ptt_max_hold_sec: 1 });
+  try {
+    await floor.request('r', 'alice');
+    await floor.request('r', 'bob');
+    const apply = floor['deps'].applyMic;
+    let unblock!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      unblock = resolve;
+    });
+    const active: string[][] = [];
+    floor['deps'].applyMic = async (room, uid, on) => {
+      if (uid === 'alice' && !on) await gate;
+      await apply(room, uid, on);
+      active.push([...state.mic].filter(([, live]) => live).map(([user]) => user));
+    };
+    const release =
+      event === 'expiry'
+        ? vi.advanceTimersByTimeAsync(1000)
+        : event === 'release'
+          ? floor.release('r', 'alice')
+          : floor.revoke('r', 'alice');
+    if (event === 'expiry') await release;
+    const request = floor.request('r', 'carol');
+    expect(state.mic.get('carol')).toBeUndefined();
+    unblock();
+    await release;
+    expect(await request).toEqual({ granted: false, queue_pos: 1 });
+    expect(active).toEqual([[], ['bob']]);
+    expect(floor.view('r')).toMatchObject({ holder: 'bob', queue: ['carol'] });
+  } finally {
+    floor.close();
+    vi.useRealTimers();
+  }
 });

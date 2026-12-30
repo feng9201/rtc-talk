@@ -22,12 +22,9 @@ function peerKey(roomId: string, uid: string): string {
 
 export class MediaNode {
   private readonly rooms = new Map<string, RoomMedia>();
-  /** 同一 roomId 正在 createRouter 的共享 Promise，避免并发首建覆盖 */
-  private readonly opening = new Map<string, Promise<RoomMedia | undefined>>();
-  /** closeRoom 发生在 Router 创建完成之前 */
-  private readonly discard = new Set<string>();
-  /** removePeer 发生在 addPeer 的 await 返回之前，回来后不要再把这个人加进去 */
-  private readonly skipped = new Set<string>();
+  // 同名房间重建和同 UID 重入时，旧任务不能提交或清理新实例。
+  private readonly opening = new Map<string, { generation: symbol; task: Promise<RoomMedia | undefined> }>();
+  private readonly joining = new Map<string, symbol>();
   private shuttingDown = false;
   private readonly servers: ms.WebRtcServer[] = [];
   private answer: AnswerHandler = () => Promise.reject(new TalkError(500, 'no answer handler'));
@@ -87,36 +84,36 @@ export class MediaNode {
 
   async addPeer(roomId: string, uid: string, muted: boolean, videoOn = false): Promise<void> {
     const key = peerKey(roomId, uid);
-    this.skipped.delete(key);
-    const room = (await this.openRoom(roomId)) ?? this.rooms.get(roomId);
-    if (this.skipped.has(key)) {
-      this.skipped.delete(key);
-      this.log.info({ room: roomId, uid }, 'addPeer skipped, peer already left');
-      return;
+    const ticket = Symbol(key);
+    this.joining.set(key, ticket);
+    try {
+      const room = await this.openRoom(roomId);
+      if (this.joining.get(key) !== ticket) return;
+      if (!room || this.rooms.get(roomId) !== room) throw new TalkError(409, 'media room closed');
+      room.addPeer(uid, muted, videoOn);
+    } finally {
+      if (this.joining.get(key) === ticket) this.joining.delete(key);
     }
-    if (!room) return;
-    room.addPeer(uid, muted, videoOn);
   }
 
-  /** 同一房间只创建一次 Router。并发的 addPeer 等待同一次创建。 */
   private openRoom(roomId: string): Promise<RoomMedia | undefined> {
+    if (this.shuttingDown) return Promise.reject(new TalkError(409, 'media node closed'));
     const existing = this.rooms.get(roomId);
     if (existing) return Promise.resolve(existing);
     const pending = this.opening.get(roomId);
-    if (pending) return pending;
-    const task = this.createRoom(roomId);
-    this.opening.set(roomId, task);
-    void task.finally(() => {
-      if (this.opening.get(roomId) === task) this.opening.delete(roomId);
+    if (pending) return pending.task;
+    const generation = Symbol(roomId);
+    const task = this.createRoom(roomId, generation).finally(() => {
+      if (this.opening.get(roomId)?.generation === generation) this.opening.delete(roomId);
     });
+    this.opening.set(roomId, { generation, task });
     return task;
   }
 
-  private async createRoom(roomId: string): Promise<RoomMedia | undefined> {
+  private async createRoom(roomId: string, generation: symbol): Promise<RoomMedia | undefined> {
     const worker = this.pool.pick();
     const router = await worker.createRouter({ mediaCodecs: MEDIA_CODECS });
-    const discarded = this.discard.delete(roomId);
-    if (discarded || this.shuttingDown) {
+    if (this.opening.get(roomId)?.generation !== generation || this.shuttingDown) {
       router.close();
       this.log.info({ room: roomId, router: router.id }, 'router discarded');
       return undefined;
@@ -139,20 +136,12 @@ export class MediaNode {
   }
 
   removePeer(roomId: string, uid: string): void {
-    const room = this.rooms.get(roomId);
-    if (room?.peers.has(uid)) {
-      room.removePeer(uid);
-      return;
-    }
-    // 房间还在创建，或人还没写进 RoomMedia：记下，避免 await 回来后又加进去
-    this.skipped.add(peerKey(roomId, uid));
-    if (room || !this.opening.has(roomId)) {
-      this.log.warn({ room: roomId, uid }, 'removePeer: peer not in media room');
-    }
+    this.joining.delete(peerKey(roomId, uid));
+    this.rooms.get(roomId)?.removePeer(uid);
   }
 
   closeRoom(roomId: string): void {
-    if (this.opening.has(roomId)) this.discard.add(roomId);
+    this.opening.delete(roomId);
     const room = this.rooms.get(roomId);
     if (!room) return;
     const routerId = room.router.id;
@@ -167,6 +156,7 @@ export class MediaNode {
     sdp: string,
     tracks?: { mid: string; kind: 'audio' | 'video'; source?: 'mic' | 'camera' | 'screen'; closed?: boolean }[],
     video?: { enabled: boolean; max_publishers: number },
+    checkMic?: () => void,
   ) {
     const room = this.rooms.get(roomId);
     const peer = room?.peers.get(uid);
@@ -183,11 +173,38 @@ export class MediaNode {
       }
       return count;
     };
-    const result = await peer.publish(sdp, tracks, video, countRoomVideo);
+    const result = await peer.publish(sdp, tracks, video, countRoomVideo, checkMic);
+    if (this.rooms.get(roomId) !== room || room.peers.get(uid) !== peer) {
+      throw new TalkError(409, 'publisher left');
+    }
     for (const producer of peer.producers.values()) {
       for (const other of room.peers.values()) other.subscribe(producer, uid);
     }
     return result;
+  }
+
+  checkVideoResume(
+    roomId: string,
+    uid: string,
+    source: 'camera' | 'screen',
+    policy: { enabled: boolean; max_publishers: number },
+  ): void {
+    if (!policy.enabled) throw new TalkError(409, 'video disabled by room policy');
+    const room = this.rooms.get(roomId);
+    if (!room) return;
+    let active = 0;
+    let matches = 0;
+    for (const peer of room.peers.values()) {
+      for (const p of peer.producers.values()) {
+        if (p.closed || p.kind !== 'video') continue;
+        const target = peer.uid === uid && p.appData.source === source;
+        if (target) matches++;
+        if (target || !p.paused) active++;
+      }
+    }
+    if (matches > 1) throw new TalkError(409, 'duplicate video source');
+    if (active > policy.max_publishers || (!matches && active >= policy.max_publishers))
+      throw new TalkError(409, 'video publisher limit reached');
   }
 
   async setMuted(
@@ -237,7 +254,8 @@ export class MediaNode {
 
   close(): void {
     this.shuttingDown = true;
-    for (const roomId of this.opening.keys()) this.discard.add(roomId);
+    this.opening.clear();
+    this.joining.clear();
     for (const room of this.rooms.values()) room.close();
     this.rooms.clear();
     for (const s of this.servers) s.close();

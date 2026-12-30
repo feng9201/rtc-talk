@@ -138,4 +138,46 @@ describe('signaling over websocket', () => {
     const body = (await (await fetch(`${base}/healthz`)).json()) as any;
     expect(body.signaling).toEqual({ connections: 1, sessions: 1, rooms: 1 });
   });
+
+  it.each([
+    ['other', false],
+    [',', false],
+    ['r-1', true],
+    ['r-1,other', true],
+  ] as const)('checks updated room scope %s during resume', async (rooms, allowed) => {
+    const { c, hello } = await client('alice');
+    await c.req('room.join', { room_id: 'r-1' });
+    c.ws.terminate();
+    await c.closed;
+    const next = await connect(base, await token('alice', rooms));
+    clients.push(next);
+    const res = await next.req('session.hello', { ...HELLO, resume: { session_id: hello.session_id } });
+    expect(res.data.resumed).toBe(allowed);
+    if (allowed) expect(res.data.room.room.room_id).toBe('r-1');
+    else {
+      expect(res.data.room).toBeUndefined();
+      expect(app.signaling.rooms.get('r-1')).toBeUndefined();
+      expect((await next.req('room.join', { room_id: 'r-1' })).error?.code).toBe(403);
+      expect((await next.req('room.join', { room_id: 'other' })).ok).toBe(rooms === 'other');
+    }
+  });
+
+  it('restores self mute but requires a new levels subscription', async () => {
+    const { c: a } = await client('alice');
+    const { c: b, hello } = await client('bob');
+    await a.req('room.join', { room_id: 'r' });
+    const joined = await b.req('room.join', { room_id: 'r', media: { audio: { muted: false } } });
+    expect(joined.data.self.audio.muted).toBe(false);
+    await b.req('room.subscribeLevels', { enabled: true });
+    b.ws.terminate();
+    await b.closed;
+    await a.req('host.muteAll', {});
+    const next = await client('bob', { ...HELLO, resume: { session_id: hello.session_id } });
+    expect(next.hello.room.self).toMatchObject({ uid: 'bob', audio: { muted: true } });
+    expect(app.signaling['levelsSubscribers'].has('bob')).toBe(false);
+    await next.c.req('room.subscribeLevels', { enabled: true });
+    expect(app.signaling['levelsSubscribers'].has('bob')).toBe(true);
+    await next.c.req('room.subscribeLevels', { enabled: false });
+    expect(app.signaling['levelsSubscribers'].has('bob')).toBe(false);
+  });
 });

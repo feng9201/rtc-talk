@@ -106,6 +106,28 @@ export class PeerMedia {
   private dirty = false;
   private closed = false;
   needsFlush = false;
+  private retryTimer?: NodeJS.Timeout;
+  private retries = 0;
+
+  private cancelRetry(): void {
+    if (this.retryTimer) clearTimeout(this.retryTimer);
+    this.retryTimer = undefined;
+  }
+
+  private retryOffer(err: unknown): void {
+    if (this.closed) return;
+    this.needsFlush = true;
+    if (this.dirty || this.retryTimer || this.retries >= 3) return;
+    if (err instanceof TalkError && [401, 403, 404, 480].includes(err.code)) return;
+    this.retryTimer = setTimeout(
+      () => {
+        this.retryTimer = undefined;
+        this.schedule(false);
+      },
+      500 * 2 ** this.retries++,
+    );
+    this.retryTimer.unref?.();
+  }
 
   constructor(
     readonly uid: string,
@@ -126,16 +148,58 @@ export class PeerMedia {
     return [...this.producers.values()].find((p) => p.kind === 'audio');
   }
 
-  async publish(
+  private publishTail = Promise.resolve();
+
+  // 一次只允许一个发送协商修改 Transport 和 Producer，失败不阻塞后续请求。
+  publish(...args: Parameters<PeerMedia['publishOnce']>) {
+    const result = this.publishTail.then(() => this.publishOnce(...args));
+    this.publishTail = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  }
+
+  private requireActive(late?: { close(): void }): void {
+    if (!this.closed) return;
+    late?.close();
+    throw new TalkError(409, 'publisher left');
+  }
+
+  private async publishOnce(
     sdp: string,
-    tracks?: { mid: string; kind: 'audio' | 'video'; source?: 'mic' | 'camera' | 'screen' }[],
+    tracks?: { mid: string; kind: 'audio' | 'video'; source?: 'mic' | 'camera' | 'screen'; closed?: boolean }[],
     videoPolicy?: { enabled: boolean; max_publishers: number },
     countRoomVideo?: (excludeMids: Set<string>) => number,
+    checkMic?: () => void,
   ): Promise<{ sdp: string; producers: (ProducerState & { producer_id: string })[] }> {
+    this.requireActive();
     const parsed = parseSdp(sdp);
+    if (!parsed.tracks.some((track) => !track.closed)) throw new TalkError(400, 'no track to publish');
+    const byMid = new Map(parsed.tracks.map((t) => [t.mid, t]));
+    if (byMid.size !== parsed.tracks.length) throw new TalkError(400, 'duplicate SDP mid');
+    for (const declared of tracks ?? []) {
+      const actual = byMid.get(declared.mid);
+      if (
+        !actual ||
+        actual.kind !== declared.kind ||
+        (declared.closed !== undefined && declared.closed !== actual.closed)
+      )
+        throw new TalkError(400, 'track does not match SDP');
+    }
+    const audio = parsed.tracks.filter((t) => t.kind === 'audio' && !t.closed);
+    if (
+      audio.length > 1 ||
+      (audio.length &&
+        [...this.producers.values()].some(
+          (p) => p.kind === 'audio' && !p.closed && !parsed.tracks.some((t) => t.mid === String(p.appData.mid)),
+        ))
+    )
+      throw new TalkError(409, 'duplicate mic track');
+    if (audio.length && !this.muted) checkMic?.();
     this.checkVideoPolicy(parsed.tracks, tracks, videoPolicy, countRoomVideo);
     if (!this.send) {
-      this.send = await this.router.createWebRtcTransport({
+      const send = await this.router.createWebRtcTransport({
         webRtcServer: this.webRtcServer,
         enableUdp: true,
         enableTcp: true,
@@ -143,84 +207,119 @@ export class PeerMedia {
         iceConsentTimeout: 30,
         appData: { uid: this.uid, dir: 'send' },
       });
+      this.requireActive(send);
+      this.send = send;
       this.send.on('dtlsstatechange', (state) => {
         if (state === 'failed') this.log.warn({ uid: this.uid }, 'send dtls failed');
       });
     }
     if (!this.sendConnected) {
       await this.send.connect({ dtlsParameters: parsed.dtls });
+      this.requireActive();
       this.sendConnected = true;
       this.remoteIceUfrag = parsed.iceUfrag;
     } else if (this.pendingSendRestart || (parsed.iceUfrag && parsed.iceUfrag !== this.remoteIceUfrag)) {
       await this.send.restartIce();
+      this.requireActive();
       this.pendingSendRestart = false;
       this.remoteIceUfrag = parsed.iceUfrag;
     }
 
     const produced: (ProducerState & { producer_id: string })[] = [];
     const sections: SdpSection[] = [];
-    for (const track of parsed.tracks) {
-      if (track.closed || !track.rtpParameters) {
-        const existing = [...this.producers.entries()].find(([, p]) => p.appData.mid === track.mid);
-        if (existing) {
-          existing[1].close();
-          this.producers.delete(existing[0]);
+    // 先准备整批新轨，旧轨在应答构建成功后才退役。
+    const staged: ms.Producer[] = [];
+    const retire = new Set<ms.Producer>();
+    const changed = new Map<ms.Producer, boolean>();
+    try {
+      for (const track of parsed.tracks) {
+        if (track.closed || !track.rtpParameters) {
+          for (const old of this.producers.values()) if (old.appData.mid === track.mid) retire.add(old);
+          sections.push({ mid: track.mid, kind: track.kind, closed: true, direction: 'inactive' });
+          continue;
         }
-        sections.push({ mid: track.mid, kind: track.kind, closed: true, direction: 'inactive' });
-        continue;
-      }
-      const declared = tracks?.find((t) => t.mid === track.mid)?.source;
-      const source = track.kind === 'video' ? (declared === 'screen' ? 'screen' : 'camera') : 'mic';
-      const existing = [...this.producers.values()].find((p) => p.appData.mid === track.mid && !p.closed);
-      const paused = source === 'screen' ? this.screenMuted : source === 'camera' ? this.cameraMuted : this.muted;
-      if (existing && canReuse(existing, track.rtpParameters, source)) {
-        // 同一路重发布：沿用 producer，只对齐暂停状态，避免 ICE restart 丢首帧
-        if (existing.paused !== paused) await (paused ? existing.pause() : existing.resume());
-        produced.push({ mid: track.mid, producer_id: existing.id, kind: track.kind, source, paused: existing.paused });
+        const declared = tracks?.find((t) => t.mid === track.mid)?.source;
+        const source = track.kind === 'video' ? (declared === 'screen' ? 'screen' : 'camera') : 'mic';
+        const existing = [...this.producers.values()].find((p) => p.appData.mid === track.mid && !p.closed);
+        const paused = source === 'screen' ? this.screenMuted : source === 'camera' ? this.cameraMuted : this.muted;
+        if (existing && canReuse(existing, track.rtpParameters, source)) {
+          // 同一路重发布：沿用 producer，只对齐暂停状态，避免 ICE restart 丢首帧
+          if (existing.paused !== paused) {
+            changed.set(existing, existing.paused);
+            await (paused ? existing.pause() : existing.resume());
+          }
+          this.requireActive();
+          produced.push({
+            mid: track.mid,
+            producer_id: existing.id,
+            kind: track.kind,
+            source,
+            paused: existing.paused,
+          });
+          sections.push({
+            mid: track.mid,
+            kind: track.kind,
+            closed: false,
+            direction: 'recvonly',
+            rtpParameters: existing.rtpParameters,
+          });
+          continue;
+        }
+        if (existing) {
+          if (existing.rtpParameters.encodings?.[0]?.ssrc === track.rtpParameters.encodings?.[0]?.ssrc)
+            throw new TalkError(409, 'changed track requires a fresh SSRC');
+          retire.add(existing);
+        }
+        const producer = await this.send.produce({
+          kind: track.kind,
+          rtpParameters: track.rtpParameters,
+          paused,
+          appData: { uid: this.uid, mid: track.mid, source },
+        });
+        this.requireActive(producer);
+        staged.push(producer);
+        produced.push({ mid: track.mid, producer_id: producer.id, kind: track.kind, source, paused: producer.paused });
         sections.push({
           mid: track.mid,
           kind: track.kind,
           closed: false,
           direction: 'recvonly',
-          rtpParameters: existing.rtpParameters,
+          rtpParameters: producer.rtpParameters,
         });
-        continue;
       }
-      if (existing) existing.close();
-      const producer = await this.send.produce({
-        kind: track.kind,
-        rtpParameters: track.rtpParameters,
-        paused,
-        appData: { uid: this.uid, mid: track.mid, source },
+      if (produced.length === 0) throw new TalkError(400, 'no track to publish');
+      const answer = buildSdp({
+        transport: this.send,
+        sections,
+        setup: 'passive',
+        offering: false,
+        sessionId: this.sessionId,
+        sessionVersion: ++this.sdpVersion,
       });
-      this.producers.set(producer.id, producer);
-      this.watchProducer(producer);
-      this.onProducer?.(producer);
-      produced.push({ mid: track.mid, producer_id: producer.id, kind: track.kind, source, paused: producer.paused });
-      sections.push({
-        mid: track.mid,
-        kind: track.kind,
-        closed: false,
-        direction: 'recvonly',
-        rtpParameters: producer.rtpParameters,
-      });
+      for (const old of retire) old.close();
+      for (const producer of staged) {
+        this.producers.set(producer.id, producer);
+        this.watchProducer(producer);
+        this.onProducer?.(producer);
+      }
+      return { sdp: answer, producers: produced };
+    } catch (err) {
+      for (const producer of staged) producer.close();
+      for (const [producer, paused] of changed) {
+        if (!producer.closed)
+          await (paused ? producer.pause() : producer.resume()).catch((cause: unknown) => {
+            this.log.error({ cause, uid: this.uid }, 'producer rollback failed');
+            producer.close();
+          });
+      }
+      throw err;
     }
-    if (produced.length === 0) throw new TalkError(400, 'no track to publish');
-    const answer = buildSdp({
-      transport: this.send,
-      sections,
-      setup: 'passive',
-      offering: false,
-      sessionId: this.sessionId,
-      sessionVersion: ++this.sdpVersion,
-    });
-    return { sdp: answer, producers: produced };
   }
 
   /** 房间视频策略：enabled=false 拒绝视频轨；max_publishers 按房间内视频 producer 数计；同一 uid 每种 source 最多 1 路。 */
   private checkVideoPolicy(
     parsedTracks: ParsedTrack[],
-    tracks?: { mid: string; kind: 'audio' | 'video'; source?: 'mic' | 'camera' | 'screen' }[],
+    tracks?: { mid: string; kind: 'audio' | 'video'; source?: 'mic' | 'camera' | 'screen'; closed?: boolean }[],
     videoPolicy?: { enabled: boolean; max_publishers: number },
     countRoomVideo?: (excludeMids: Set<string>) => number,
   ): void {
@@ -243,7 +342,10 @@ export class PeerMedia {
       const source = p.appData.source === 'screen' ? 'screen' : 'camera';
       if (sources.has(source)) throw new TalkError(409, `duplicate ${source} video track`);
     }
-    if (countRoomVideo && countRoomVideo(offerMids) + newVideo.length > videoPolicy.max_publishers) {
+    const active = [...sources].filter((source) =>
+      source === 'screen' ? !this.screenMuted : !this.cameraMuted,
+    ).length;
+    if (countRoomVideo && countRoomVideo(offerMids) + active > videoPolicy.max_publishers) {
       throw new TalkError(409, 'video publisher limit reached');
     }
   }
@@ -279,7 +381,18 @@ export class PeerMedia {
       if (source === 'mic') return p.kind === 'audio';
       return p.kind === 'video' && (p.appData.source === 'screen' ? 'screen' : 'camera') === source;
     });
-    await Promise.all(targets.map((p) => (muted ? p.pause() : p.resume())));
+    await Promise.all(
+      targets.map(async (p) => {
+        if (!muted) return p.resume();
+        try {
+          await p.pause();
+        } catch (err) {
+          // 无法确认闭麦时停止该音轨，不能让已撤权的麦克风继续发送。
+          if (source === 'mic') p.close();
+          throw err;
+        }
+      }),
+    );
     return targets.map((p) => ({
       mid: String(p.appData.mid ?? ''),
       kind: p.kind === 'video' ? 'video' : 'audio',
@@ -304,6 +417,7 @@ export class PeerMedia {
 
   close(): void {
     this.closed = true;
+    this.cancelRetry();
     this.pendingConsumers.clear();
     if (this.timer) clearTimeout(this.timer);
     for (const s of this.slots) s.consumer?.close();
@@ -401,8 +515,12 @@ export class PeerMedia {
     }
   }
 
-  private schedule(): void {
+  private schedule(fresh = true): void {
     if (this.closed) return;
+    if (fresh) {
+      this.cancelRetry();
+      this.retries = 0;
+    }
     this.dirty = true;
     if (this.busy || this.timer) return;
     this.timer = setTimeout(() => {
@@ -422,7 +540,7 @@ export class PeerMedia {
       }
     } catch (err) {
       this.log.warn({ err, uid: this.uid }, 'recv negotiate failed');
-      this.needsFlush = true;
+      this.retryOffer(err);
     } finally {
       this.busy = false;
       if (this.dirty && !this.closed) this.schedule();
@@ -431,6 +549,7 @@ export class PeerMedia {
 
   private async negotiateOnce(): Promise<void> {
     if (!this.recv || this.slots.length === 0) return;
+    const offered = this.slots.map((slot) => ({ slot, consumer: slot.consumer, reservation: slot.reservation }));
     const sections: SdpSection[] = this.slots.map((s) => ({
       mid: s.mid,
       kind: s.kind,
@@ -463,16 +582,33 @@ export class PeerMedia {
     try {
       answerSdp = await this.answer(this.uid, { sdp: offer, consumers, closed });
     } catch (err) {
-      this.needsFlush = true;
+      this.retryOffer(err);
       this.log.info({ err: (err as Error).message, uid: this.uid }, 'recv offer not answered');
       return;
     }
-    const parsed = parseSdp(answerSdp);
+    if (this.closed) return;
+    this.needsFlush = false;
+    const parsed = parseSdp(answerSdp, 'answer');
     if (!this.recvConnected) {
       await this.recv.connect({ dtlsParameters: parsed.dtls });
       this.recvConnected = true;
     }
-    await Promise.all(this.slots.filter((s) => s.consumer && !s.closed).map((s) => s.consumer!.resume()));
+    if (this.closed) return;
+    await Promise.all(
+      offered.map(async ({ slot, consumer, reservation }) => {
+        if (
+          !consumer ||
+          consumer.closed ||
+          slot.closed ||
+          slot.consumer !== consumer ||
+          slot.reservation !== reservation
+        )
+          return;
+        const matches = parsed.tracks.filter((track) => track.mid === slot.mid);
+        if (matches.length === 1 && matches[0]?.kind === slot.kind && !matches[0].closed) await consumer.resume();
+        else if (!consumer.paused) await consumer.pause();
+      }),
+    );
   }
 }
 

@@ -33,7 +33,7 @@ function dtlsRole(setup: string | undefined): ms.DtlsRole {
 }
 
 /** 客户端 offer/answer → DTLS 参数 + 每条 m-line 的 RTP 参数 */
-export function parseSdp(sdp: string): ParsedSdp {
+export function parseSdp(sdp: string, purpose: 'publish' | 'answer' = 'publish'): ParsedSdp {
   let sdpObject: sdpTransform.SessionDescription;
   try {
     sdpObject = sdpTransform.parse(sdp);
@@ -54,6 +54,13 @@ export function parseSdp(sdp: string): ParsedSdp {
     // tracks[].mid、协议中的 mid 一致，否则严格比较错配（两路视频被判成同 source）
     const mid = String(m.mid ?? tracks.length);
     const direction = m.direction ?? 'sendrecv';
+    if (purpose === 'answer') {
+      if (kind && m.mid !== undefined) {
+        const accepted = m.port !== 0 && (direction === 'recvonly' || direction === 'sendrecv');
+        tracks.push({ mid, kind, direction, closed: !accepted });
+      }
+      continue;
+    }
     if (!kind) {
       tracks.push({ mid, kind: 'audio', direction: 'inactive', closed: true });
       continue;

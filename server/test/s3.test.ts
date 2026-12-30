@@ -378,4 +378,36 @@ describe('call and p2p mode', () => {
     expect(await kicked).toEqual({ reason: 'kicked' });
     expect(await left).toEqual({ uid: 'bob', reason: 'kicked' });
   });
+
+  it('releases unselected invitees and expires an accepted call without room entry', async () => {
+    const base = await start({ TALK_CALL_RING_SEC: '1' });
+    const a = await open(base, 'alice'),
+      b = await open(base, 'bob'),
+      c = await open(base, 'carol'),
+      d = await open(base, 'dave');
+    const invite = await a.req('call.invite', { callees: ['bob', 'carol', 'dave'] });
+    const id = { call_id: invite.data.call_id };
+    expect((await d.req('call.reject', { ...id, code: 603 })).ok).toBe(true);
+    expect((await d.req('call.accept', id)).ok).toBe(false);
+    expect((await b.req('call.accept', id)).ok).toBe(true);
+    expect((await c.req('call.accept', id)).ok).toBe(false);
+    expect((await c.req('call.invite', { callees: ['dave'] })).ok).toBe(true);
+    await c.req('session.bye', {});
+    expect(await a.waitNtf('call.state', (data) => data.state === 'timeout', 2500)).toMatchObject(id);
+  });
+
+  it('preserves an excepted holder without leaving other members queued', async () => {
+    const base = await start();
+    const a = await open(base, 'alice'),
+      b = await open(base, 'bob');
+    await join(a, 'ptt', { talk_mode: 'ptt' });
+    await join(b, 'ptt');
+    await b.req('floor.request', {});
+    await a.req('floor.request', {});
+    const state = a.waitNtf('floor.state', (d) => d.holder === 'bob' && d.queue.length === 0);
+    expect((await a.req('host.muteAll', { except: ['bob'] })).data).toEqual({ muted: ['alice'] });
+    await state;
+    expect((await b.req('media.setMute', { source: 'mic', muted: false })).ok).toBe(true);
+    expect((await b.req('floor.release', {})).data.floor).toMatchObject({ holder: null, queue: [] });
+  });
 });

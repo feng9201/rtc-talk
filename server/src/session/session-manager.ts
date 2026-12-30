@@ -60,7 +60,9 @@ export class SessionManager {
     const uid = conn.claims.uid;
     const candidate = resumeId ? this.byId.get(resumeId) : undefined;
 
-    if (candidate && candidate.uid === uid) {
+    // 新凭证不再允许原房间时，走下方替换流程，释放旧成员及媒体，再建立空会话。
+    const allowed = !candidate?.roomId || !conn.claims.rooms || conn.claims.rooms.includes(candidate.roomId);
+    if (candidate && candidate.uid === uid && allowed) {
       const previousConn = candidate.conn && candidate.conn !== conn ? candidate.conn : null;
       if (previousConn) this.byConn.delete(previousConn);
       this.clearDetach(candidate);

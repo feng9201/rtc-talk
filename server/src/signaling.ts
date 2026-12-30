@@ -1,3 +1,4 @@
+import { Serial } from './room/serial.js';
 import { z } from 'zod';
 import { buildIceServers, type IceConfig } from './auth/ice.js';
 import { CallManager } from './call/call-manager.js';
@@ -172,7 +173,10 @@ export class Signaling {
         this.rooms.setMuted(roomId, uid, muted);
       },
       applyMic: (roomId, uid, on) =>
-        this.announceProducers(this.rooms.get(roomId), uid, () => this.opts.media?.setMuted(roomId, uid, !on, 'mic')),
+        this.withMedia(roomId, uid, async (room) => {
+          if (on && this.floors.view(roomId).holder !== uid) throw new TalkError(409, 'floor changed');
+          await this.announceProducers(room, uid, () => this.opts.media?.setMuted(roomId, uid, !on, 'mic'));
+        }),
       notify: (uid, method, data) => this.notify(uid, method, data),
       broadcast: (roomId, method, data) => {
         const room = this.rooms.get(roomId);
@@ -219,7 +223,7 @@ export class Signaling {
   /** mediasoup 要给接收端发 offer 时回调 */
   async answerRecvOffer(uid: string, offer: RecvOffer): Promise<string> {
     const conn = this.sessions.ofUid(uid)?.conn;
-    if (!conn?.isOpen) throw new Error('peer offline');
+    if (!conn?.isOpen) throw new TalkError(480, 'peer offline');
     const data = (await conn.request('sfu.offer', offer)) as { sdp?: string };
     if (!data.sdp) throw new TalkError(400, 'sfu.offer answer missing sdp');
     return data.sdp;
@@ -302,6 +306,7 @@ export class Signaling {
       caps.success ? caps.data : {},
       d.resume?.session_id,
     );
+    this.levelsSubscribers.delete(session.uid);
     if (previousConn?.isOpen) {
       previousConn.notify('session.kicked', { reason: 'replaced' });
       previousConn.close(CloseCode.replaced, 'replaced');
@@ -337,21 +342,28 @@ export class Signaling {
       ...(s.claims.rooms ? { allowedRooms: s.claims.rooms } : {}),
     });
     s.roomId = d.room_id;
-    // ptt/moderated：入房即静音，等 floor 授予才 resume（发言权由服务端控制）
-    if (joined.room.policy.talk_mode !== 'free' && !joined.peer.audio.muted) {
-      this.rooms.setMuted(d.room_id, s.uid, true);
+    // peerJoined 已广播，失败时走正常离房补偿。不能撤销同 UID 后续的重入。
+    const current = () => this.rooms.get(d.room_id)?.members.get(s.uid) === joined.peer;
+    try {
+      if (joined.room.policy.talk_mode !== 'free' && !joined.peer.audio.muted) {
+        this.rooms.setMuted(d.room_id, s.uid, true);
+      }
+      await this.opts.media?.addPeer(d.room_id, s.uid, joined.peer.audio.muted, videoOn);
+      if (!current()) throw new TalkError(409, 'not in room');
+      const view = await this.roomView(d.room_id, s.uid);
+      if (!view || !current()) throw new TalkError(409, 'not in room');
+      this.log.info({ uid: s.uid, room: d.room_id, media: view.media_mode }, 'room joined');
+      return view;
+    } catch (err) {
+      if (current()) this.rooms.leave(d.room_id, s.uid, 'leave');
+      throw err;
     }
-    await this.opts.media?.addPeer(d.room_id, s.uid, joined.peer.audio.muted, videoOn);
-    const view = await this.roomView(d.room_id, s.uid);
-    if (!view) throw new TalkError(409, 'not in room');
-    this.log.info({ uid: s.uid, room: d.room_id, media: view.media_mode }, 'room joined');
-    return view;
   }
 
   private setPolicy(s: Session, data: unknown) {
     if (!s.roomId) throw new TalkError(409, 'not in room');
-    const policy = this.rooms.setPolicy(s.roomId, s.uid, parseData(PolicyInputSchema, data));
-    return { policy };
+    const patch = parseData(PolicyInputSchema, data);
+    return this.withMedia(s.roomId, s.uid, async (room) => ({ policy: this.rooms.setPolicy(room.id, s.uid, patch) }));
   }
 
   private hangup(s: Session, data: unknown) {
@@ -370,19 +382,40 @@ export class Signaling {
     return {};
   }
 
+  // 只串行影响配额的操作；离房不排队，旧房的待执行操作不能绑定到新成员。
+  private readonly mediaQueues = new WeakMap<Room, Serial>();
+
+  private withMedia<T>(roomId: string, uid: string, action: (room: Room) => Promise<T>): Promise<T> {
+    const room = this.rooms.get(roomId);
+    const member = room?.members.get(uid);
+    if (!room || !member) throw new TalkError(409, 'not in room');
+    const queue = this.mediaQueues.get(room) ?? new Serial();
+    this.mediaQueues.set(room, queue);
+    return queue.run(async () => {
+      await Promise.resolve(); // 先登记队尾，再触发可能同步派发的策略事件。
+      if (this.rooms.get(roomId)?.members.get(uid) !== member) throw new TalkError(409, 'member changed');
+      return action(room);
+    });
+  }
+
   private async setMute(s: Session, data: unknown) {
     const d = parseData(SetMuteSchema, data);
     if (!s.roomId) throw new TalkError(409, 'not in room');
-    const room = this.rooms.get(s.roomId);
-    if (d.source === 'mic') {
-      if (!d.muted) this.checkSpeakAllowed(s, room);
-      const peer = this.rooms.setMuted(s.roomId, s.uid, d.muted);
-      await this.announceProducers(room, s.uid, () => this.opts.media?.setMuted(s.roomId!, s.uid, d.muted, 'mic'));
-      return { audio: peer.audio };
-    }
-    const peer = this.rooms.setVideoSource(s.roomId, s.uid, d.source, !d.muted);
-    await this.announceProducers(room, s.uid, () => this.opts.media?.setMuted(s.roomId!, s.uid, d.muted, d.source));
-    return { video: peer.video };
+    return this.withMedia(s.roomId, s.uid, async (room) => {
+      if (!d.muted) {
+        if (d.source === 'mic') this.checkSpeakAllowed(s, room);
+        else this.opts.media?.checkVideoResume(room.id, s.uid, d.source, room.policy.video);
+      }
+      const member = room.members.get(s.uid);
+      const states = await this.opts.media?.setMuted(room.id, s.uid, d.muted, d.source);
+      if (this.rooms.get(room.id)?.members.get(s.uid) !== member) throw new TalkError(409, 'member changed');
+      const result =
+        d.source === 'mic'
+          ? { audio: this.rooms.setMuted(room.id, s.uid, d.muted).audio }
+          : { video: this.rooms.setVideoSource(room.id, s.uid, d.source, !d.muted).video };
+      for (const state of states ?? []) this.broadcast(room, 'media.producer', { uid: s.uid, ...state }, s.uid);
+      return result;
+    });
   }
 
   /** 执行媒体侧状态变更并把受影响 producer 广播给其他成员（media.producer） */
@@ -392,8 +425,9 @@ export class Signaling {
     run: () =>
       Promise<{ mid: string; kind: 'audio' | 'video'; source: string; paused: boolean }[] | undefined> | undefined,
   ): Promise<void> {
+    const member = room?.members.get(uid);
     const states = (await run()) ?? [];
-    if (!room) return;
+    if (!room || !member || this.rooms.get(room.id)?.members.get(uid) !== member) return;
     for (const st of states) this.broadcast(room, 'media.producer', { uid, ...st }, uid);
   }
 
@@ -437,20 +471,38 @@ export class Signaling {
   private async hostMuteAll(s: Session, data: unknown) {
     const d = parseData(HostMuteAllSchema, data);
     const room = this.requireHost(s);
-    const except = new Set(d.except ?? []);
-    const muted: string[] = [];
-    for (const uid of [...room.members.keys()]) {
-      if (except.has(uid)) continue;
-      this.rooms.setMuted(room.id, uid, true);
-      // 先通知本人（UI 提示），再把媒体事实广播给房间
-      this.notify(uid, 'media.forceMute', { source: 'mic', by: s.uid });
-      await this.announceProducers(room, uid, () => this.opts.media?.setMuted(room.id, uid, true, 'mic'));
-      muted.push(uid);
-    }
-    this.floors.reset(room.id);
-    this.broadcast(room, 'floor.state', this.floors.view(room.id));
-    this.log.info({ room: room.id, by: s.uid, muted }, 'host muted all');
-    return { muted };
+    return this.withMedia(room.id, s.uid, async () => {
+      const except = new Set(d.except ?? []);
+      const muted: string[] = [];
+      const failed: string[] = [];
+      const holder = this.floors.view(room.id).holder;
+      const holderMember = holder ? room.members.get(holder) : undefined;
+      for (const [uid, member] of [...room.members]) {
+        if (this.rooms.get(room.id) !== room) throw new TalkError(409, 'room changed');
+        if (room.members.get(uid) !== member || except.has(uid)) continue;
+        try {
+          this.rooms.setMuted(room.id, uid, true);
+          this.notify(uid, 'media.forceMute', { source: 'mic', by: s.uid });
+          await this.announceProducers(room, uid, () => this.opts.media?.setMuted(room.id, uid, true, 'mic'));
+          muted.push(uid);
+        } catch (err) {
+          failed.push(uid);
+          this.log.error({ err, room: room.id, uid }, 'mute failed');
+        }
+      }
+      if (this.rooms.get(room.id) !== room) throw new TalkError(409, 'room changed');
+      if (
+        holder &&
+        except.has(holder) &&
+        room.members.get(holder) === holderMember &&
+        this.floors.view(room.id).holder === holder
+      ) {
+        this.floors.clearQueue(room.id);
+      } else this.floors.reset(room.id);
+      this.broadcast(room, 'floor.state', this.floors.view(room.id));
+      this.log.info({ room: room.id, by: s.uid, muted }, 'host muted all');
+      return failed.length ? { muted, failed } : { muted };
+    });
   }
 
   private hostKick(s: Session, data: unknown) {
@@ -510,11 +562,18 @@ export class Signaling {
     if (!this.opts.media) throw new TalkError(501, 'sfu not enabled');
     // 客户端发布时接收侧必然已就绪：重试此前未应答的 recv offer
     // （如客户端 sfu.offer handler 注册晚于他人发布，被回 501 后只能等这里恢复）
-    this.opts.media.onPeerOnline(s.roomId, s.uid);
-    const video = this.rooms.get(s.roomId)?.policy.video;
-    const result = await this.opts.media.publish(s.roomId, s.uid, d.sdp, d.tracks, video);
-    await this.announceProducers(this.rooms.get(s.roomId), s.uid, async () => result.producers);
-    return result;
+    const media = this.opts.media;
+    return this.withMedia(s.roomId, s.uid, async (room) => {
+      if (this.modes.current(room.id) === 'p2p') throw new TalkError(409, 'room is in p2p mode');
+      const member = room.members.get(s.uid);
+      media.onPeerOnline(room.id, s.uid);
+      const result = await media.publish(room.id, s.uid, d.sdp, d.tracks, room.policy.video, () =>
+        this.checkSpeakAllowed(s, room),
+      );
+      if (this.rooms.get(room.id)?.members.get(s.uid) !== member) throw new TalkError(409, 'publisher left');
+      for (const state of result.producers) this.broadcast(room, 'media.producer', { uid: s.uid, ...state }, s.uid);
+      return result;
+    });
   }
 
   private async restartIce(s: Session, data: unknown) {
@@ -541,6 +600,7 @@ export class Signaling {
       case 'peerLeft': {
         const sess = this.sessions.ofUid(ev.uid);
         if (sess?.roomId === ev.room.id) sess.roomId = null;
+        this.calls.onPeerLeft(ev.room.id, ev.uid);
         this.opts.media?.removePeer(ev.room.id, ev.uid);
         this.broadcast(ev.room, 'room.peerLeft', { uid: ev.uid, reason: ev.reason });
         this.floors.drop(ev.room.id, ev.uid);
